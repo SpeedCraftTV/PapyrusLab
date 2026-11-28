@@ -5,7 +5,12 @@ import json
 import numpy as np
 import pytest
 
-from papyruslab.core.operations import BrightnessOperation, ContrastOperation, GammaOperation
+from papyruslab.core.operations import (
+    BrightnessOperation,
+    ContrastOperation,
+    GammaOperation,
+    InvertOperation,
+)
 from papyruslab.core.processing import (
     InvalidImageError,
     InvalidOperationError,
@@ -584,6 +589,244 @@ def test_gamma_reset_restores_original():
     image = np.array([[64, 128]], dtype=np.uint8)
     pipeline = ProcessingPipeline(image)
     pipeline.apply(GammaOperation(2))
+
+    reset = pipeline.reset()
+
+    np.testing.assert_array_equal(reset, image)
+    np.testing.assert_array_equal(pipeline.current, image)
+    assert pipeline.history == ()
+
+
+def test_invert_uint8_uses_full_dtype_domain():
+    image = np.array([[0, 1, 128, 255]], dtype=np.uint8)
+
+    result = InvertOperation().apply(image)
+
+    np.testing.assert_array_equal(result, np.array([[255, 254, 127, 0]], dtype=np.uint8))
+
+
+def test_invert_uint16_uses_full_dtype_domain():
+    image = np.array([[0, 1, 32768, 65535]], dtype=np.uint16)
+
+    result = InvertOperation().apply(image)
+
+    np.testing.assert_array_equal(
+        result,
+        np.array([[65535, 65534, 32767, 0]], dtype=np.uint16),
+    )
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_invert_float_requires_explicit_domain_and_preserves_dtype(dtype):
+    image = np.array([[0.0, 0.25, 1.0]], dtype=dtype)
+
+    with pytest.raises(InvalidOperationError):
+        InvertOperation().apply(image)
+
+    result = InvertOperation(lower=0, upper=1).apply(image)
+
+    assert result.dtype == image.dtype
+    np.testing.assert_allclose(result, np.array([[1.0, 0.75, 0.0]], dtype=dtype))
+
+
+def test_invert_exchanges_negative_asymmetric_domain_bounds():
+    image = np.array([[-10.0, -2.0, 5.0]], dtype=np.float64)
+
+    result = InvertOperation(lower=-10, upper=5).apply(image)
+
+    np.testing.assert_array_equal(result, np.array([[5.0, -3.0, -10.0]]))
+
+
+def test_invert_handles_extreme_opposite_float64_bounds_without_overflow():
+    image = np.array([[-1e308, 0.0, 1e308]], dtype=np.float64)
+
+    result = InvertOperation(lower=-1e308, upper=1e308).apply(image)
+
+    np.testing.assert_array_equal(result, np.array([[1e308, 0.0, -1e308]]))
+    assert np.isfinite(result).all()
+
+
+def test_invert_preserves_extreme_same_sign_float64_bounds():
+    lower = float(1e300)
+    upper = float(np.nextafter(1e300, np.inf))
+    image = np.array([[lower, upper]], dtype=np.float64)
+
+    result = InvertOperation(lower=lower, upper=upper).apply(image)
+
+    np.testing.assert_array_equal(result, np.array([[upper, lower]]))
+
+
+def test_invert_preserves_bounds_on_strongly_asymmetric_domain():
+    lower = -1e-300
+    upper = 1e300
+    image = np.array([[lower, 0.0, upper]], dtype=np.float64)
+
+    result = InvertOperation(lower=lower, upper=upper).apply(image)
+
+    np.testing.assert_array_equal(result, np.array([[upper, upper + lower, lower]]))
+
+
+def test_invert_exchanges_explicit_domain_bounds_exactly():
+    image = np.array([[3.0, 5.0, 7.0]], dtype=np.float64)
+
+    result = InvertOperation(lower=3, upper=7).apply(image)
+
+    np.testing.assert_array_equal(result, np.array([[7.0, 5.0, 3.0]]))
+
+
+def test_double_invert_restores_all_uint16_intensities():
+    image = np.arange(65536, dtype=np.uint16).reshape(256, 256)
+
+    result = InvertOperation().apply(InvertOperation().apply(image))
+
+    np.testing.assert_array_equal(result, image)
+
+
+def test_double_invert_restores_explicit_integer_domain():
+    image = np.arange(100, 201, dtype=np.uint16).reshape(1, -1)
+    operation = InvertOperation(lower=100, upper=200)
+
+    result = operation.apply(operation.apply(image))
+
+    np.testing.assert_array_equal(result, image)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: InvertOperation(lower=0),
+        lambda: InvertOperation(lower=1, upper=1),
+        lambda: InvertOperation(lower=1, upper=0),
+        lambda: InvertOperation(lower=np.nan, upper=1),
+        lambda: InvertOperation(lower=True, upper=1),
+    ],
+)
+def test_invert_rejects_invalid_domains(factory):
+    with pytest.raises(InvalidOperationError):
+        factory()
+
+
+def test_invert_rejects_fractional_bounds_for_integer_images():
+    image = np.array([[0, 128, 255]], dtype=np.uint8)
+
+    with pytest.raises(InvalidOperationError):
+        InvertOperation(lower=0.0, upper=255.0).apply(image)
+
+
+def test_invert_rejects_domain_incompatible_with_dtype():
+    with pytest.raises(InvalidOperationError):
+        InvertOperation(lower=-1, upper=256).apply(np.array([[0]], dtype=np.uint8))
+
+
+def test_invert_rejects_pixels_outside_domain():
+    image = np.array([[-1.0, 0.5, 1.1]], dtype=np.float64)
+
+    with pytest.raises(InvalidImageError):
+        InvertOperation(lower=0, upper=1).apply(image)
+
+
+def test_invert_preserves_constant_rgb_values_and_dimensions():
+    image = np.full((2, 3, 3), 64, dtype=np.uint8)
+
+    result = InvertOperation().apply(image)
+
+    assert result.shape == image.shape
+    np.testing.assert_array_equal(result, np.full_like(image, 191))
+
+
+def test_invert_preserves_rgba_alpha_exactly():
+    image = np.zeros((1, 2, 4), dtype=np.uint16)
+    image[..., :3] = 100
+    image[..., 3] = 54321
+
+    result = InvertOperation().apply(image)
+
+    np.testing.assert_array_equal(result[..., :3], np.full((1, 2, 3), 65435, dtype=np.uint16))
+    np.testing.assert_array_equal(result[..., 3], image[..., 3])
+
+
+def test_double_invert_restores_integer_and_float_images():
+    integer_image = np.array([[0, 1, 127, 255]], dtype=np.uint8)
+    float_image = np.array([[-10.0, -2.5, 5.0]], dtype=np.float64)
+
+    integer_result = InvertOperation().apply(InvertOperation().apply(integer_image))
+    float_result = InvertOperation(lower=-10, upper=5).apply(
+        InvertOperation(lower=-10, upper=5).apply(float_image)
+    )
+
+    np.testing.assert_array_equal(integer_result, integer_image)
+    np.testing.assert_allclose(float_result, float_image)
+
+
+def test_invert_preserves_non_finite_values_when_pipeline_allows_them():
+    image = np.array([[np.nan, np.inf, -np.inf, 0.25]], dtype=np.float64)
+    pipeline = ProcessingPipeline(image, non_finite_policy="preserve")
+
+    result = pipeline.apply(InvertOperation(lower=0, upper=1))
+
+    assert np.isnan(result[0, 0])
+    assert np.isposinf(result[0, 1])
+    assert np.isneginf(result[0, 2])
+    assert result[0, 3] == 0.75
+
+
+def test_invert_does_not_modify_original_and_is_reproducible():
+    image = np.array([[0, 64, 255]], dtype=np.uint8)
+    before = image.copy()
+    first = ProcessingPipeline(image)
+    second = ProcessingPipeline(image)
+
+    first_result = first.apply(InvertOperation())
+    second_result = second.apply(InvertOperation())
+
+    np.testing.assert_array_equal(first_result, second_result)
+    np.testing.assert_array_equal(image, before)
+    assert not np.shares_memory(first_result, image)
+
+
+def test_invert_history_records_domain_mode_and_parameters():
+    pipeline = ProcessingPipeline(np.array([[0.0, 1.0]], dtype=np.float64))
+
+    pipeline.apply(InvertOperation(lower=-1, upper=2))
+
+    assert pipeline.history_as_dict()[0]["name"] == "invert"
+    assert pipeline.history_as_dict()[0]["parameters"] == {
+        "lower": -1,
+        "upper": 2,
+        "domain_mode": "explicit",
+    }
+    assert json.loads(pipeline.history_as_json()) == pipeline.history_as_dict()
+
+
+def test_invert_combines_with_existing_operations_in_order():
+    image = np.array([[64]], dtype=np.uint8)
+    pipeline = ProcessingPipeline(image)
+
+    result = pipeline.apply_many([BrightnessOperation(64), InvertOperation()])
+
+    np.testing.assert_array_equal(result, [[127]])
+
+
+def test_invert_apply_many_is_atomic_on_domain_error():
+    image = np.array([[0.5]], dtype=np.float64)
+    pipeline = ProcessingPipeline(image)
+
+    with pytest.raises(InvalidImageError):
+        pipeline.apply_many(
+            [
+                BrightnessOperation(1),
+                InvertOperation(lower=0, upper=1),
+            ]
+        )
+
+    np.testing.assert_array_equal(pipeline.current, image)
+    assert pipeline.history == ()
+
+
+def test_invert_reset_restores_original():
+    image = np.array([[0, 64, 255]], dtype=np.uint8)
+    pipeline = ProcessingPipeline(image)
+    pipeline.apply(InvertOperation())
 
     reset = pipeline.reset()
 

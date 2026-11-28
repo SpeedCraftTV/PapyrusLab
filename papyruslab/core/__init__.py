@@ -12,7 +12,12 @@ from papyruslab.core.constants import (
 )
 from papyruslab.core.data_manager import DataManager
 from papyruslab.core.image_handler import ImageHandler
-from papyruslab.core.operations import BrightnessOperation, ContrastOperation, GammaOperation
+from papyruslab.core.operations import (
+    BrightnessOperation,
+    ContrastOperation,
+    GammaOperation,
+    InvertOperation,
+)
 from papyruslab.core.processing import (
     CallableOperation,
     InvalidImageError,
@@ -31,6 +36,7 @@ __all__ = [
     "BrightnessOperation",
     "ContrastOperation",
     "GammaOperation",
+    "InvertOperation",
     "ProcessingError",
     "InvalidImageError",
     "InvalidOperationError",

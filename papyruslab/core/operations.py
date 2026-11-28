@@ -347,3 +347,128 @@ class GammaOperation(ProcessingOperation):
             transform,
             "GammaOperation",
         )
+
+
+class InvertOperation(ProcessingOperation):
+    """Invert intensities within a fixed or explicitly declared domain.
+
+    The mathematical operation is ``output = lower + upper - input``.
+    Integer images use their complete dtype range by default and require
+    integer explicit bounds. Floating-point images require explicit finite
+    bounds. The calculation uses sign-aware equivalent forms to avoid
+    overflowing ``lower + upper`` for finite float64 domains. Exact
+    floating-point double inversion is guaranteed only where both inversions
+    are exactly representable; otherwise the result can differ by rounding.
+    """
+
+    def __init__(
+        self,
+        *,
+        lower: int | float | None = None,
+        upper: int | float | None = None,
+    ) -> None:
+        if (lower is None) != (upper is None):
+            raise InvalidOperationError("lower and upper must be provided together")
+        if lower is not None and upper is not None:
+            _validate_real_parameter("lower", lower)
+            _validate_real_parameter("upper", upper)
+            if lower >= upper:
+                raise InvalidOperationError("lower must be less than upper")
+            domain_mode = "explicit"
+        else:
+            domain_mode = "dtype_fixed"
+        self._spec = OperationSpec(
+            "invert",
+            {
+                "lower": lower,
+                "upper": upper,
+                "domain_mode": domain_mode,
+            },
+        )
+
+    def _resolve_domain(self, dtype: np.dtype) -> tuple[float, float]:
+        """Resolve and validate the inversion domain for an image dtype."""
+        parameters = self._spec.parameters
+        lower = parameters["lower"]
+        upper = parameters["upper"]
+        if parameters["domain_mode"] == "dtype_fixed":
+            if dtype == np.dtype(np.uint8):
+                return 0.0, 255.0
+            if dtype == np.dtype(np.uint16):
+                return 0.0, 65535.0
+            raise InvalidOperationError(
+                "Floating-point inversion requires explicit lower and upper bounds"
+            )
+
+        if lower is None or upper is None:
+            raise InvalidOperationError("An explicit inversion domain requires both bounds")
+        if np.issubdtype(dtype, np.integer):
+            if type(lower) is not int or type(upper) is not int:
+                raise InvalidOperationError(
+                    "Explicit bounds for integer images must be built-in integers"
+                )
+            integer_limits = np.iinfo(dtype)
+            if lower < integer_limits.min or upper > integer_limits.max:
+                raise InvalidOperationError(
+                    f"Inversion domain must fit within the {dtype} intensity range"
+                )
+        else:
+            float_limits = np.finfo(dtype)
+            if lower < float_limits.min or upper > float_limits.max:
+                raise InvalidOperationError(
+                    f"Inversion domain must fit within the {dtype} intensity range"
+                )
+        return float(lower), float(upper)
+
+    @staticmethod
+    def _validate_domain_pixels(
+        image: np.ndarray,
+        lower: float,
+        upper: float,
+    ) -> None:
+        """Reject finite color pixels outside the declared domain."""
+        channels = image if image.ndim == 2 else image[..., :3]
+        finite_mask = np.isfinite(channels) if np.issubdtype(channels.dtype, np.inexact) else None
+        if finite_mask is None:
+            finite_mask = np.ones(channels.shape, dtype=bool)
+        finite_values = channels[finite_mask].astype(np.float64, copy=False)
+        if ((finite_values < lower) | (finite_values > upper)).any():
+            raise InvalidImageError("Finite image values fall outside the inversion domain")
+
+    @property
+    def spec(self) -> OperationSpec:
+        """Return the serializable inversion specification."""
+        return self._spec
+
+    def validate_input(self, image: np.ndarray) -> None:
+        """Validate supported image data and the declared inversion domain."""
+        super().validate_input(image)
+        _validate_image_for_operation(image)
+        lower, upper = self._resolve_domain(image.dtype)
+        self._validate_domain_pixels(image, lower, upper)
+
+    def apply(self, image: np.ndarray) -> np.ndarray:
+        """Exchange the declared lower and upper intensity bounds."""
+        self.validate_input(image)
+        lower, upper = self._resolve_domain(image.dtype)
+
+        def transform(values: np.ndarray) -> np.ndarray:
+            with np.errstate(over="ignore", invalid="ignore"):
+                if lower >= 0:
+                    transformed = lower + (upper - values)
+                elif upper <= 0:
+                    transformed = upper - (values - lower)
+                else:
+                    transformed = np.where(
+                        values >= 0,
+                        lower + (upper - values),
+                        (lower - values) + upper,
+                    )
+            transformed = np.where(values == lower, upper, transformed)
+            return np.where(values == upper, lower, transformed)
+
+        return _transform_channels(
+            image,
+            transform,
+            "InvertOperation",
+        )
