@@ -11,6 +11,12 @@ from papyruslab.core.constants import (
     ZOOM_STEP,
 )
 from papyruslab.core.data_manager import DataManager
+from papyruslab.core.histogram import (
+    HistogramError,
+    HistogramResult,
+    HistogramStatistics,
+    calculate_histogram,
+)
 from papyruslab.core.image_handler import ImageHandler
 from papyruslab.core.operations import (
     BrightnessOperation,
@@ -33,6 +39,10 @@ from papyruslab.core.processing import (
 __all__ = [
     "DataManager",
     "ImageHandler",
+    "HistogramError",
+    "HistogramResult",
+    "HistogramStatistics",
+    "calculate_histogram",
     "BrightnessOperation",
     "ContrastOperation",
     "GammaOperation",

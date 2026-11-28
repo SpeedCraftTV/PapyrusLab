@@ -15,8 +15,10 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QMainWindow,
     QMessageBox,
+    QScrollArea,
     QSplitter,
     QStatusBar,
+    QTabWidget,
     QWidget,
 )
 
@@ -34,6 +36,7 @@ from papyruslab.core.image_handler import ImageHandler
 from papyruslab.i18n.translator import Translator
 from papyruslab.ui.styles import DARK_THEME
 from papyruslab.ui.widgets.file_explorer import FileExplorer
+from papyruslab.ui.widgets.histogram_widget import HistogramWidget
 from papyruslab.ui.widgets.image_viewer import ImageViewer
 from papyruslab.ui.widgets.processing_panel import ProcessingPanel
 
@@ -115,32 +118,50 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # Left splitter (file explorer + main area)
-        left_right_splitter = QSplitter(Qt.Orientation.Horizontal)
+        # Primary horizontal layout: compact explorer, dominant viewer, right tools.
+        main_splitter = QSplitter(Qt.Orientation.Horizontal)
 
         # File explorer (pass translator for localization)
         self.file_explorer = FileExplorer(self.translator)
-        left_right_splitter.addWidget(self.file_explorer)
+        main_splitter.addWidget(self.file_explorer)
 
         # Image viewer
         self.image_viewer = ImageViewer()
-        left_right_splitter.addWidget(self.image_viewer)
+        main_splitter.addWidget(self.image_viewer)
 
-        # Processing panel (pass translator for localization)
+        self.histogram_widget = HistogramWidget(self.translator)
         self.processing_panel = ProcessingPanel(self.translator)
-        left_right_splitter.addWidget(self.processing_panel)
+        self.tools_tabs = QTabWidget()
+        self.histogram_tab_index = self.tools_tabs.addTab(
+            self._scrollable_panel(self.histogram_widget),
+            self.translator._("tab_histogram"),
+        )
+        self.processing_tab_index = self.tools_tabs.addTab(
+            self._scrollable_panel(self.processing_panel),
+            self.translator._("tab_filters"),
+        )
+        self.tools_tabs.setMinimumWidth(260)
+        self.processing_panel.setMinimumWidth(self.histogram_widget.minimumWidth())
+        main_splitter.addWidget(self.tools_tabs)
 
-        # Set splitter proportions
-        left_right_splitter.setStretchFactor(0, 1)
-        left_right_splitter.setStretchFactor(1, 2)
-        left_right_splitter.setStretchFactor(2, 1)
+        main_splitter.setStretchFactor(0, 1)
+        main_splitter.setStretchFactor(1, 4)
+        main_splitter.setStretchFactor(2, 2)
+        main_splitter.setSizes([180, 720, 360])
 
-        main_layout.addWidget(left_right_splitter)
+        main_layout.addWidget(main_splitter)
         central_widget.setLayout(main_layout)
 
         self.setCentralWidget(central_widget)
 
         logger.info("UI created successfully")
+
+    @staticmethod
+    def _scrollable_panel(widget: QWidget) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(widget)
+        return scroll
 
     def create_menu_bar(self):
         """Create the menu bar."""
@@ -165,6 +186,8 @@ class MainWindow(QMainWindow):
 
         # View menu
         view_menu = self.menuBar().addMenu(self.tr(self.translator._("menu_view")))
+        self.file_menu = file_menu
+        self.view_menu = view_menu
 
         self.action_zoom_in = QAction(self.tr(self.translator._("action_zoom_in")))
         self.action_zoom_in.setShortcut(QKeySequence.StandardKey.ZoomIn)
@@ -181,8 +204,17 @@ class MainWindow(QMainWindow):
         self.action_fit.triggered.connect(self.image_viewer.fit_to_window)
         view_menu.addAction(self.action_fit)
 
+        self.action_toggle_histogram = QAction(
+            self.tr(self.translator._("action_toggle_histogram"))
+        )
+        self.action_toggle_histogram.setCheckable(True)
+        self.action_toggle_histogram.setChecked(True)
+        self.action_toggle_histogram.triggered.connect(self.toggle_histogram)
+        view_menu.addAction(self.action_toggle_histogram)
+
         # Tools menu
         tools_menu = self.menuBar().addMenu(self.tr(self.translator._("menu_tools")))
+        self.tools_menu = tools_menu
 
         self.action_language = QAction(self.tr(self.translator._("action_language")))
         self.action_language.triggered.connect(self.on_change_language)
@@ -190,6 +222,7 @@ class MainWindow(QMainWindow):
 
         # Help menu
         help_menu = self.menuBar().addMenu(self.tr(self.translator._("menu_help")))
+        self.help_menu = help_menu
 
         self.action_about = QAction(self.tr(self.translator._("action_about")))
         self.action_about.triggered.connect(self.on_about)
@@ -226,6 +259,16 @@ class MainWindow(QMainWindow):
         """Connect signals and slots."""
         self.file_explorer.file_selected.connect(self.on_file_selected)
         self.image_viewer.zoom_changed.connect(self.on_zoom_changed)
+
+    def toggle_histogram(self, visible: bool):
+        """Show or hide the histogram without recalculating scientific data."""
+        if visible:
+            self.tools_tabs.tabBar().setTabVisible(self.histogram_tab_index, True)
+            self.tools_tabs.setCurrentIndex(self.histogram_tab_index)
+        else:
+            if self.tools_tabs.currentIndex() == self.histogram_tab_index:
+                self.tools_tabs.setCurrentIndex(self.processing_tab_index)
+            self.tools_tabs.tabBar().setTabVisible(self.histogram_tab_index, False)
 
     def on_open_file(self):
         """Handle open file action."""
@@ -269,6 +312,7 @@ class MainWindow(QMainWindow):
 
             if display_array is not None:
                 self.image_viewer.set_image(display_array)
+                self.histogram_widget.set_image(img_array)
 
                 # Update status
                 info = self.image_handler.get_image_info()
@@ -280,8 +324,10 @@ class MainWindow(QMainWindow):
                 )
                 logger.info(f"Image displayed: {file_path}")
             else:
+                self.histogram_widget.clear()
                 self.show_error(self.translator._("msg_error_load"))
         else:
+            self.histogram_widget.clear()
             self.show_error(self.translator._("msg_error_load"))
             self.status_label.showMessage(self.translator._("status_error"))
 
@@ -309,13 +355,24 @@ class MainWindow(QMainWindow):
         self.action_zoom_in.setText(self.translator._("action_zoom_in"))
         self.action_zoom_out.setText(self.translator._("action_zoom_out"))
         self.action_fit.setText(self.translator._("action_fit_window"))
+        self.action_toggle_histogram.setText(self.translator._("action_toggle_histogram"))
 
         self.action_language.setText(self.translator._("action_language"))
         self.action_about.setText(self.translator._("action_about"))
 
-        # Update menu titles
-        self.menuBar().clear()
-        self.create_menu_bar()
+        # Update menu titles without recreating actions or toolbar bindings.
+        self.file_menu.setTitle(self.translator._("menu_file"))
+        self.view_menu.setTitle(self.translator._("menu_view"))
+        self.tools_menu.setTitle(self.translator._("menu_tools"))
+        self.help_menu.setTitle(self.translator._("menu_help"))
+        self.tools_tabs.setTabText(
+            self.histogram_tab_index,
+            self.translator._("tab_histogram"),
+        )
+        self.tools_tabs.setTabText(
+            self.processing_tab_index,
+            self.translator._("tab_filters"),
+        )
 
         # Update status bar
         if hasattr(self, "status_label"):
@@ -328,6 +385,8 @@ class MainWindow(QMainWindow):
             self.image_viewer.retranslate_ui()
         if hasattr(self.processing_panel, "retranslate_ui"):
             self.processing_panel.retranslate_ui()
+        if hasattr(self.histogram_widget, "retranslate_ui"):
+            self.histogram_widget.retranslate_ui()
 
     def on_about(self):
         """Show about dialog."""
