@@ -20,6 +20,7 @@ from papyruslab.core.histogram import (
 from papyruslab.core.image_handler import ImageHandler
 from papyruslab.core.operations import (
     BrightnessOperation,
+    CLAHEOperation,
     ContrastOperation,
     GammaOperation,
     InvertOperation,
@@ -44,6 +45,7 @@ __all__ = [
     "HistogramStatistics",
     "calculate_histogram",
     "BrightnessOperation",
+    "CLAHEOperation",
     "ContrastOperation",
     "GammaOperation",
     "InvertOperation",

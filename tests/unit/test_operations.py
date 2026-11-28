@@ -1,12 +1,15 @@
 """Unit tests for concrete scientific brightness and contrast operations."""
 
 import json
+from unittest.mock import patch
 
+import cv2
 import numpy as np
 import pytest
 
 from papyruslab.core.operations import (
     BrightnessOperation,
+    CLAHEOperation,
     ContrastOperation,
     GammaOperation,
     InvertOperation,
@@ -328,6 +331,193 @@ def test_reset_restores_original_after_concrete_operations():
 
     np.testing.assert_array_equal(reset, image)
     np.testing.assert_array_equal(pipeline.current, image)
+    assert pipeline.history == ()
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+def test_clahe_matches_opencv_and_preserves_dtype_and_shape(dtype):
+    image = np.arange(77, dtype=dtype).reshape(7, 11)
+    operation = CLAHEOperation(clip_limit=2.0, tile_grid_size=(3, 4))
+
+    result = operation.apply(image)
+    expected = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(3, 4)).apply(image)
+
+    assert result.dtype == image.dtype
+    assert result.shape == image.shape
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_clahe_preserves_original_and_handles_non_contiguous_input():
+    base = np.arange(96, dtype=np.uint16).reshape(8, 12)
+    image = base[:, ::2]
+    before = image.copy()
+
+    result = CLAHEOperation().apply(image)
+
+    np.testing.assert_array_equal(image, before)
+    assert not np.shares_memory(result, image)
+    assert result.flags.c_contiguous
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        np.full((4, 5), 42, dtype=np.uint8),
+        np.full((4, 5), 42000, dtype=np.uint16),
+        np.array([[0, 255], [1, 254]], dtype=np.uint8),
+        np.array([[0, 65535], [1, 65534]], dtype=np.uint16),
+        np.arange(1, dtype=np.uint8).reshape(1, 1),
+    ],
+)
+def test_clahe_handles_constant_extreme_and_small_images(image):
+    result = CLAHEOperation().apply(image)
+
+    assert result.dtype == image.dtype
+    assert result.shape == image.shape
+    assert np.isfinite(result).all()
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: CLAHEOperation(0),
+        lambda: CLAHEOperation(-1),
+        lambda: CLAHEOperation(np.nan),
+        lambda: CLAHEOperation(np.inf),
+        lambda: CLAHEOperation(True),
+        lambda: CLAHEOperation(clip_limit=False),
+        lambda: CLAHEOperation(tile_grid_size=(0, 8)),
+        lambda: CLAHEOperation(tile_grid_size=(8, 0)),
+        lambda: CLAHEOperation(tile_grid_size=(8,)),
+        lambda: CLAHEOperation(tile_grid_size=(8.0, 8)),
+        lambda: CLAHEOperation(tile_grid_size=(4097, 1)),
+    ],
+)
+def test_clahe_rejects_invalid_parameters(factory):
+    with pytest.raises(InvalidOperationError):
+        factory()
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        np.ones((2, 2), dtype=np.float32),
+        np.ones((2, 2), dtype=np.float64),
+        np.ones((2, 2, 3), dtype=np.uint8),
+        np.ones((2, 2, 4), dtype=np.uint16),
+    ],
+)
+def test_clahe_rejects_float_and_color_images(image):
+    with pytest.raises(InvalidImageError):
+        CLAHEOperation().validate_input(image)
+
+
+def test_clahe_is_reproducible_and_recorded_in_history():
+    image = np.arange(64, dtype=np.uint8).reshape(8, 8)
+    first = ProcessingPipeline(image)
+    second = ProcessingPipeline(image)
+
+    first_result = first.apply(CLAHEOperation(clip_limit=3, tile_grid_size=(2, 3)))
+    second_result = second.apply(CLAHEOperation(clip_limit=3, tile_grid_size=(2, 3)))
+
+    np.testing.assert_array_equal(first_result, second_result)
+    assert first.history_as_dict() == [
+        {
+            "order": 1,
+            "input_dtype": "uint8",
+            "output_dtype": "uint8",
+            "dtype_policy": "preserve",
+            "name": "clahe",
+            "parameters": {"clip_limit": 3.0, "tile_grid_size": [2, 3]},
+        }
+    ]
+    assert json.loads(first.history_as_json()) == first.history_as_dict()
+
+
+def test_clahe_low_contrast_image_matches_opencv():
+    image = np.array(
+        [[1000, 1001, 1002, 1003], [1001, 1002, 1003, 1004]],
+        dtype=np.uint16,
+    )
+
+    result = CLAHEOperation(clip_limit=2, tile_grid_size=(2, 2)).apply(image)
+    expected = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(2, 2)).apply(image)
+
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_clahe_rejects_dangerous_uint16_lut_before_opencv_allocation():
+    operation = CLAHEOperation(tile_grid_size=(64, 64))
+    image = np.zeros((64, 64), dtype=np.uint16)
+
+    with patch("papyruslab.core.operations.cv2.createCLAHE") as create_clahe:
+        with pytest.raises(InvalidOperationError, match="128 MiB"):
+            operation.apply(image)
+
+    create_clahe.assert_not_called()
+
+
+def test_clahe_memory_budget_depends_on_dtype():
+    image = np.zeros((64, 64), dtype=np.uint8)
+    operation = CLAHEOperation(tile_grid_size=(64, 64))
+
+    with patch(
+        "papyruslab.core.operations.cv2.createCLAHE",
+        wraps=cv2.createCLAHE,
+    ) as create_clahe:
+        result = operation.apply(image)
+
+    assert result.dtype == np.uint8
+    create_clahe.assert_called_once()
+
+
+def test_clahe_rejects_excessive_padding_before_opencv_allocation():
+    operation = CLAHEOperation(tile_grid_size=(4096, 1))
+    image = np.zeros((1, 1), dtype=np.uint8)
+
+    with patch("papyruslab.core.operations.cv2.createCLAHE") as create_clahe:
+        with pytest.raises(InvalidOperationError, match="padding"):
+            operation.apply(image)
+
+    create_clahe.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "clip_limit",
+    [10**1000, 2_147_483_648, 1e308],
+)
+def test_clahe_rejects_excessive_clip_limits(clip_limit):
+    with pytest.raises(InvalidOperationError):
+        CLAHEOperation(clip_limit=clip_limit)
+
+
+def test_clahe_integrates_with_existing_operations_and_reset():
+    image = np.arange(64, dtype=np.uint8).reshape(8, 8)
+    pipeline = ProcessingPipeline(image)
+
+    result = pipeline.apply_many([BrightnessOperation(1), CLAHEOperation()])
+
+    assert result.dtype == image.dtype
+    assert len(pipeline.history) == 2
+    reset = pipeline.reset()
+    np.testing.assert_array_equal(reset, image)
+    assert pipeline.history == ()
+
+
+def test_clahe_batch_failure_is_atomic():
+    image = np.zeros((64, 64), dtype=np.uint16)
+    pipeline = ProcessingPipeline(image)
+    before = pipeline.current
+
+    with pytest.raises(InvalidOperationError):
+        pipeline.apply_many(
+            [
+                BrightnessOperation(1),
+                CLAHEOperation(tile_grid_size=(64, 64)),
+            ]
+        )
+
+    np.testing.assert_array_equal(pipeline.current, before)
     assert pipeline.history == ()
 
 

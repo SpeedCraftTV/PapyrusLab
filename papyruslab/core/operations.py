@@ -15,6 +15,7 @@ import math
 from collections.abc import Callable
 from typing import Final
 
+import cv2
 import numpy as np
 
 from papyruslab.core.processing import (
@@ -32,6 +33,11 @@ SUPPORTED_OPERATION_DTYPES: Final = (
     np.dtype(np.float64),
 )
 SUPPORTED_CHANNELS: Final = (3, 4)
+CLAHE_MAX_TILE_DIMENSION: Final = 4096
+CLAHE_MAX_LUT_BYTES: Final = 128 * 1024 * 1024
+CLAHE_MAX_CLIP_LIMIT: Final = 2_147_483_647
+CLAHE_PADDING_MULTIPLIER: Final = 16
+CLAHE_MIN_PADDED_DIMENSION: Final = 256
 
 
 def _validate_real_parameter(name: str, value: object) -> None:
@@ -472,3 +478,134 @@ class InvertOperation(ProcessingOperation):
             transform,
             "InvertOperation",
         )
+
+
+class CLAHEOperation(ProcessingOperation):
+    """Apply OpenCV CLAHE to a monochrome integer image.
+
+    ``clip_limit`` is OpenCV's contrast limiting threshold. ``tile_grid_size``
+    is ``(horizontal_tiles, vertical_tiles)`` and maps directly to OpenCV's
+    ``tileGridSize`` argument. The defaults are conventional starting values,
+    not scientifically optimal values for every papyrus.
+
+    This first implementation deliberately accepts only 2D ``uint8`` and
+    ``uint16`` images. Floating-point and color images are rejected rather
+    than quantized or processed channel by channel. Reproducibility is
+    expected for the same image, parameters, OpenCV version, and platform;
+    cross-version or cross-platform bit identity is not assumed.
+
+    A conservative 128 MiB estimate caps per-tile lookup tables. The grid is
+    also limited relative to the image dimensions to bound OpenCV padding.
+    ``clip_limit`` is capped at the largest signed 32-bit integer because
+    OpenCV converts its effective per-tile limit to an integer internally.
+    """
+
+    def __init__(
+        self,
+        clip_limit: int | float = 2.0,
+        tile_grid_size: tuple[int, int] | list[int] = (8, 8),
+    ) -> None:
+        self._validate_clip_limit(clip_limit)
+        normalized_grid = self._validate_tile_grid_size(tile_grid_size)
+        self._spec = OperationSpec(
+            "clahe",
+            {
+                "clip_limit": float(clip_limit),
+                "tile_grid_size": list(normalized_grid),
+            },
+        )
+
+    @staticmethod
+    def _validate_clip_limit(value: object) -> None:
+        """Validate a finite, strictly positive OpenCV clip limit."""
+        if type(value) is int or type(value) is float:
+            numeric_value: int | float = value
+        else:
+            raise InvalidOperationError("clip_limit must be a built-in int or float")
+        _validate_real_parameter("clip_limit", numeric_value)
+        numeric_value = float(numeric_value)
+        if numeric_value <= 0 or numeric_value > CLAHE_MAX_CLIP_LIMIT:
+            raise InvalidOperationError(
+                "clip_limit must be positive and within OpenCV's safe signed-32-bit limit"
+            )
+
+    @staticmethod
+    def _validate_tile_grid_size(value: object) -> tuple[int, int]:
+        """Validate and normalize the horizontal/vertical tile counts."""
+        if not isinstance(value, (tuple, list)) or len(value) != 2:
+            raise InvalidOperationError("tile_grid_size must contain exactly two positive integers")
+        if any(type(item) is not int for item in value):
+            raise InvalidOperationError("tile_grid_size must contain exactly two positive integers")
+        horizontal, vertical = value
+        if horizontal <= 0 or vertical <= 0:
+            raise InvalidOperationError("tile_grid_size values must be positive")
+        if horizontal > CLAHE_MAX_TILE_DIMENSION or vertical > CLAHE_MAX_TILE_DIMENSION:
+            raise InvalidOperationError("tile_grid_size is too large for safe memory usage")
+        return horizontal, vertical
+
+    def _validate_memory_budget(self, image: np.ndarray) -> tuple[int, int]:
+        """Validate estimated LUT and OpenCV padding costs before allocation."""
+        parameters = self._spec.parameters
+        horizontal, vertical = parameters["tile_grid_size"]
+        width, height = image.shape[1], image.shape[0]
+        padded_width = ((width + horizontal - 1) // horizontal) * horizontal
+        padded_height = ((height + vertical - 1) // vertical) * vertical
+
+        max_padded_width = max(width * CLAHE_PADDING_MULTIPLIER, CLAHE_MIN_PADDED_DIMENSION)
+        max_padded_height = max(
+            height * CLAHE_PADDING_MULTIPLIER,
+            CLAHE_MIN_PADDED_DIMENSION,
+        )
+        if padded_width > max_padded_width or padded_height > max_padded_height:
+            raise InvalidOperationError("CLAHE tile grid would require excessive OpenCV padding")
+
+        histogram_bins = 256 if image.dtype == np.dtype(np.uint8) else 65536
+        tile_count = horizontal * vertical
+        lut_bytes = tile_count * histogram_bins * image.dtype.itemsize
+        if lut_bytes > CLAHE_MAX_LUT_BYTES:
+            raise InvalidOperationError(
+                "CLAHE lookup tables exceed the conservative 128 MiB memory budget"
+            )
+
+        tile_width = padded_width // horizontal
+        tile_height = padded_height // vertical
+        tile_area = tile_width * tile_height
+        clip_limit = float(parameters["clip_limit"])
+        if clip_limit * tile_area > float(CLAHE_MAX_CLIP_LIMIT * histogram_bins):
+            raise InvalidOperationError(
+                "clip_limit is too large for OpenCV's internal CLAHE calculation"
+            )
+        return padded_width, padded_height
+
+    @property
+    def spec(self) -> OperationSpec:
+        """Return the serializable CLAHE specification."""
+        return self._spec
+
+    def validate_input(self, image: np.ndarray) -> None:
+        """Validate the monochrome integer image contract."""
+        super().validate_input(image)
+        if image.ndim != 2:
+            raise InvalidImageError("CLAHE supports only 2D monochrome images")
+        if image.dtype not in (np.dtype(np.uint8), np.dtype(np.uint16)):
+            raise InvalidImageError("CLAHE supports only uint8 and uint16 images")
+        self._validate_memory_budget(image)
+
+    def apply(self, image: np.ndarray) -> np.ndarray:
+        """Apply CLAHE without normalizing or modifying the input image."""
+        self.validate_input(image)
+        parameters = self._spec.parameters
+        clip_limit = float(parameters["clip_limit"])
+        tile_grid_size = tuple(parameters["tile_grid_size"])
+        source = np.ascontiguousarray(image)
+        try:
+            clahe = cv2.createCLAHE(
+                clipLimit=clip_limit,
+                tileGridSize=tile_grid_size,
+            )
+            result = clahe.apply(source)
+        except cv2.error as exc:
+            raise OperationExecutionError("OpenCV CLAHE execution failed") from exc
+        if result.dtype != image.dtype or result.shape != image.shape:
+            raise OperationExecutionError("OpenCV CLAHE changed the image contract")
+        return np.array(result, copy=True, order="K")
