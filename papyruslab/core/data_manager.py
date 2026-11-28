@@ -167,6 +167,16 @@ class DataManager:
 
         return metadata.processing_history if metadata.processing_history is not None else []
 
+    def clear_processing_history(self, file_path: str) -> bool:
+        """Clear the recorded processing history for one registered image."""
+        metadata = self.metadata_registry.get(file_path)
+        if metadata is None:
+            logger.warning(f"No metadata found for {file_path}")
+            return False
+        metadata.processing_history.clear()
+        logger.info(f"Cleared processing history for {Path(file_path).name}")
+        return True
+
     def clear_registry(self):
         """Clear all registered metadata."""
         self.metadata_registry.clear()

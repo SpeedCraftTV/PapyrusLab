@@ -40,6 +40,8 @@ class HistogramWidget(QWidget):
         super().__init__()
         self.translator = translator or Translator()
         self.current_image: Optional[np.ndarray] = None
+        self.original_image: Optional[np.ndarray] = None
+        self.processed_image: Optional[np.ndarray] = None
         self.result: Optional[HistogramResult] = None
         self.analysis_error: Optional[str] = None
         self.no_finite_values = False
@@ -51,6 +53,10 @@ class HistogramWidget(QWidget):
 
         self.channel_combo = QComboBox()
         self.channel_combo.currentIndexChanged.connect(self._recalculate)
+        self.source_combo = QComboBox()
+        self.source_combo.addItem("", "original")
+        self.source_combo.addItem("", "processed")
+        self.source_combo.currentIndexChanged.connect(self._source_changed)
         self.bins_spinbox = QSpinBox()
         self.bins_spinbox.setRange(1, 4096)
         self.bins_spinbox.setValue(256)
@@ -66,9 +72,14 @@ class HistogramWidget(QWidget):
         self.plot = _HistogramPlot(self)
 
         controls = QFormLayout()
-        controls.addRow(self.translator._("histogram_channel"), self.channel_combo)
-        controls.addRow(self.translator._("histogram_bins"), self.bins_spinbox)
-        controls.addRow(self.translator._("histogram_scale"), self.scale_combo)
+        self.source_form_label = QLabel()
+        self.channel_form_label = QLabel()
+        self.bins_form_label = QLabel()
+        self.scale_form_label = QLabel()
+        controls.addRow(self.source_form_label, self.source_combo)
+        controls.addRow(self.channel_form_label, self.channel_combo)
+        controls.addRow(self.bins_form_label, self.bins_spinbox)
+        controls.addRow(self.scale_form_label, self.scale_combo)
 
         self.controls_group = QGroupBox()
         self.controls_group.setLayout(controls)
@@ -92,6 +103,25 @@ class HistogramWidget(QWidget):
         """Update labels and channel names without changing the data."""
         self.controls_group.setTitle(self.translator._("histogram_controls"))
         self.statistics_group.setTitle(self.translator._("histogram_statistics"))
+        self.source_form_label.setText(self.translator._("histogram_source"))
+        self.channel_form_label.setText(self.translator._("histogram_channel"))
+        self.bins_form_label.setText(self.translator._("histogram_bins"))
+        self.scale_form_label.setText(self.translator._("histogram_scale"))
+        current_source = self.source_combo.currentData()
+        self.source_combo.blockSignals(True)
+        self.source_combo.setItemText(
+            0,
+            self.translator._("histogram_source_original"),
+        )
+        self.source_combo.setItemText(
+            1,
+            self.translator._("histogram_source_processed"),
+        )
+        if current_source is not None:
+            index = self.source_combo.findData(current_source)
+            if index >= 0:
+                self.source_combo.setCurrentIndex(index)
+        self.source_combo.blockSignals(False)
         self.scale_combo.blockSignals(True)
         current_scale = self.scale_combo.currentData()
         self.scale_combo.clear()
@@ -155,7 +185,32 @@ class HistogramWidget(QWidget):
 
     def set_image(self, image: Optional[np.ndarray]) -> None:
         """Set the scientific image reference and recalculate its histogram."""
-        self.current_image = None if image is None else np.asarray(image)
+        self.original_image = None if image is None else np.asarray(image)
+        self._select_source_image()
+        self._statistics_cache_key = None
+        self._statistics_cache = None
+        self._populate_channels(None)
+        self._recalculate()
+
+    def set_processed_image(self, image: Optional[np.ndarray]) -> None:
+        """Set the processed scientific image used by the source selector."""
+        self.processed_image = None if image is None else np.asarray(image)
+        if self.source_combo.currentData() == "processed":
+            self._select_source_image()
+            self._statistics_cache_key = None
+            self._statistics_cache = None
+            self._populate_channels(None)
+            self._recalculate()
+
+    def _select_source_image(self) -> None:
+        source = self.source_combo.currentData()
+        if source == "processed":
+            self.current_image = self.processed_image
+        else:
+            self.current_image = self.original_image
+
+    def _source_changed(self) -> None:
+        self._select_source_image()
         self._statistics_cache_key = None
         self._statistics_cache = None
         self._populate_channels(None)
@@ -164,6 +219,8 @@ class HistogramWidget(QWidget):
     def clear(self) -> None:
         """Remove the image and all calculated values."""
         self.current_image = None
+        self.original_image = None
+        self.processed_image = None
         self.result = None
         self.analysis_error = None
         self.no_finite_values = False
@@ -240,7 +297,7 @@ class HistogramWidget(QWidget):
             self.hover_label.clear()
             self.source_label.setText(
                 f"{self.translator._('histogram_source')}: "
-                f"{self.translator._('histogram_source_original')}"
+                f"{self.translator._('histogram_source_' + str(self.source_combo.currentData()))}"
             )
             return
         stats = self.result.statistics
@@ -270,7 +327,7 @@ class HistogramWidget(QWidget):
         self.statistics_label.setText(values)
         self.source_label.setText(
             f"{self.translator._('histogram_source')}: "
-            f"{self.translator._('histogram_source_original')}; "
+            f"{self.translator._('histogram_source_' + str(self.source_combo.currentData()))}; "
             f"{self.translator._('histogram_channel_value_' + self.result.channel)}; "
             f"{self.translator._('histogram_domain_' + self.result.domain_mode)}"
         )

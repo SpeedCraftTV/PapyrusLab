@@ -7,18 +7,23 @@ Integrates all UI components and manages the application workflow.
 import logging
 from pathlib import Path
 
+import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QIcon, QKeySequence, QScreen
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
+    QLabel,
     QMainWindow,
     QMessageBox,
     QScrollArea,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
     QTabWidget,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -33,6 +38,19 @@ from papyruslab.core.constants import (
 )
 from papyruslab.core.data_manager import DataManager
 from papyruslab.core.image_handler import ImageHandler
+from papyruslab.core.operations import (
+    BrightnessOperation,
+    CLAHEOperation,
+    ContrastOperation,
+    GammaOperation,
+    InvertOperation,
+)
+from papyruslab.core.processing import (
+    InvalidOperationError,
+    ProcessingError,
+    ProcessingOperation,
+    ProcessingPipeline,
+)
 from papyruslab.i18n.translator import Translator
 from papyruslab.ui.styles import DARK_THEME
 from papyruslab.ui.widgets.file_explorer import FileExplorer
@@ -62,6 +80,11 @@ class MainWindow(QMainWindow):
         self.image_handler = ImageHandler()
         self.data_manager = DataManager()
         self.translator = Translator(DEFAULT_LANGUAGE)
+        self.pipeline: ProcessingPipeline | None = None
+        self.original_scientific: np.ndarray | None = None
+        self.processed_scientific: np.ndarray | None = None
+        self.current_image_path: str | None = None
+        self._viewer_sync_guard = False
 
         # Setup window
         self.setup_window()
@@ -127,7 +150,47 @@ class MainWindow(QMainWindow):
 
         # Image viewer
         self.image_viewer = ImageViewer()
-        main_splitter.addWidget(self.image_viewer)
+        self.processed_image_viewer = ImageViewer()
+        self.comparison_original_viewer = ImageViewer()
+        self.comparison_processed_viewer = ImageViewer()
+
+        self.comparison_mode_combo = QComboBox()
+        self.comparison_mode_combo.addItem("", "original")
+        self.comparison_mode_combo.addItem("", "processed")
+        self.comparison_mode_combo.addItem("", "side_by_side")
+        self.comparison_mode_label = QLabel(self.translator._("comparison_mode"))
+
+        self.comparison_original_label = QLabel()
+        self.comparison_processed_label = QLabel()
+        comparison_widget = QWidget()
+        comparison_layout = QHBoxLayout()
+        original_column = QVBoxLayout()
+        original_column.addWidget(self.comparison_original_label)
+        original_column.addWidget(self.comparison_original_viewer, 1)
+        processed_column = QVBoxLayout()
+        processed_column.addWidget(self.comparison_processed_label)
+        processed_column.addWidget(self.comparison_processed_viewer, 1)
+        comparison_layout.addLayout(original_column)
+        comparison_layout.addLayout(processed_column)
+        comparison_widget.setLayout(comparison_layout)
+
+        self.viewer_stack = QStackedWidget()
+        self.viewer_stack.addWidget(self.image_viewer)
+        self.viewer_stack.addWidget(self.processed_image_viewer)
+        self.viewer_stack.addWidget(comparison_widget)
+        self.comparison_mode_combo.currentIndexChanged.connect(self._update_comparison_mode)
+        viewer_container = QWidget()
+        viewer_layout = QVBoxLayout()
+        viewer_layout.setContentsMargins(0, 0, 0, 0)
+        mode_layout = QHBoxLayout()
+        mode_layout.addWidget(self.comparison_mode_label)
+        mode_layout.addWidget(self.comparison_mode_combo)
+        mode_layout.addStretch()
+        viewer_layout.addLayout(mode_layout)
+        viewer_layout.addWidget(self.viewer_stack, 1)
+        viewer_container.setLayout(viewer_layout)
+        main_splitter.addWidget(viewer_container)
+        self._connect_comparison_viewers()
 
         self.histogram_widget = HistogramWidget(self.translator)
         self.processing_panel = ProcessingPanel(self.translator)
@@ -153,8 +216,76 @@ class MainWindow(QMainWindow):
         central_widget.setLayout(main_layout)
 
         self.setCentralWidget(central_widget)
+        self._retranslate_comparison()
 
         logger.info("UI created successfully")
+
+    def _connect_comparison_viewers(self) -> None:
+        """Synchronize zoom and scroll positions for the side-by-side viewers."""
+        self.comparison_original_viewer.zoom_changed.connect(
+            lambda zoom: self._sync_zoom(self.comparison_processed_viewer, zoom)
+        )
+        self.comparison_processed_viewer.zoom_changed.connect(
+            lambda zoom: self._sync_zoom(self.comparison_original_viewer, zoom)
+        )
+        for source, target in (
+            (
+                self.comparison_original_viewer.scroll_area.horizontalScrollBar(),
+                self.comparison_processed_viewer.scroll_area.horizontalScrollBar(),
+            ),
+            (
+                self.comparison_original_viewer.scroll_area.verticalScrollBar(),
+                self.comparison_processed_viewer.scroll_area.verticalScrollBar(),
+            ),
+        ):
+            source.valueChanged.connect(
+                lambda value, target=target: self._sync_scroll(target, value)
+            )
+            target.valueChanged.connect(
+                lambda value, target=source: self._sync_scroll(target, value)
+            )
+
+    def _sync_zoom(self, target: ImageViewer, zoom: float) -> None:
+        if self._viewer_sync_guard:
+            return
+        self._viewer_sync_guard = True
+        target.set_zoom(zoom)
+        self._viewer_sync_guard = False
+
+    def _sync_scroll(self, target, value: int) -> None:
+        if self._viewer_sync_guard:
+            return
+        self._viewer_sync_guard = True
+        target.setValue(value)
+        self._viewer_sync_guard = False
+
+    def _update_comparison_mode(self) -> None:
+        mode = self.comparison_mode_combo.currentData()
+        index = {"original": 0, "processed": 1, "side_by_side": 2}.get(mode, 0)
+        self.viewer_stack.setCurrentIndex(index)
+        if mode == "side_by_side":
+            zoom = self.image_viewer.get_zoom()
+            self.comparison_original_viewer.set_zoom(zoom)
+            self.comparison_processed_viewer.set_zoom(zoom)
+
+    def _retranslate_comparison(self) -> None:
+        current = self.comparison_mode_combo.currentData()
+        labels = (
+            "comparison_original",
+            "comparison_processed",
+            "comparison_side_by_side",
+        )
+        self.comparison_mode_combo.blockSignals(True)
+        for index, key in enumerate(labels):
+            self.comparison_mode_combo.setItemText(index, self.translator._(key))
+        if current is not None:
+            index = self.comparison_mode_combo.findData(current)
+            if index >= 0:
+                self.comparison_mode_combo.setCurrentIndex(index)
+        self.comparison_mode_combo.blockSignals(False)
+        self.comparison_original_label.setText(self.translator._("comparison_original_label"))
+        self.comparison_processed_label.setText(self.translator._("comparison_processed_label"))
+        self.comparison_mode_label.setText(self.translator._("comparison_mode"))
 
     @staticmethod
     def _scrollable_panel(widget: QWidget) -> QScrollArea:
@@ -259,6 +390,8 @@ class MainWindow(QMainWindow):
         """Connect signals and slots."""
         self.file_explorer.file_selected.connect(self.on_file_selected)
         self.image_viewer.zoom_changed.connect(self.on_zoom_changed)
+        self.processing_panel.apply_requested.connect(self.apply_processing)
+        self.processing_panel.reset_requested.connect(self.reset_processing)
 
     def toggle_histogram(self, visible: bool):
         """Show or hide the histogram without recalculating scientific data."""
@@ -304,32 +437,221 @@ class MainWindow(QMainWindow):
         if self.image_handler.load_image(file_path):
             # Register metadata
             img_array = self.image_handler.get_image_array()
+            if img_array is None:
+                self.status_label.showMessage(self.translator._("status_error"))
+                return
             bit_depth = self.image_handler.get_image_info().get("bit_depth", 8)
             self.data_manager.register_image(file_path, img_array, bit_depth)
+            self.pipeline = ProcessingPipeline(img_array)
+            self.original_scientific = self.pipeline.original
+            self.processed_scientific = self.pipeline.current
+            self.current_image_path = file_path
+            self.histogram_widget.source_combo.setCurrentIndex(
+                self.histogram_widget.source_combo.findData("original")
+            )
+            self.histogram_widget.set_image(self.original_scientific)
+            self.histogram_widget.set_processed_image(self.processed_scientific)
+            self._update_scientific_views()
 
-            # Convert to display format and show
-            display_array = self.image_handler.convert_to_uint8_normalized()
-
-            if display_array is not None:
-                self.image_viewer.set_image(display_array)
-                self.histogram_widget.set_image(img_array)
-
-                # Update status
-                info = self.image_handler.get_image_info()
-                self.status_label.showMessage(
-                    f"{self.translator._('msg_image_loaded')} - "
-                    f"{info['filename']} - "
-                    f"{info['shape'][0]}x{info['shape'][1]} - "
-                    f"{info['bit_depth']}bit"
-                )
-                logger.info(f"Image displayed: {file_path}")
-            else:
-                self.histogram_widget.clear()
-                self.show_error(self.translator._("msg_error_load"))
+            info = self.image_handler.get_image_info()
+            self.status_label.showMessage(
+                f"{self.translator._('msg_image_loaded')} - "
+                f"{info['filename']} - "
+                f"{info['shape'][0]}x{info['shape'][1]} - "
+                f"{info['bit_depth']}bit"
+            )
+            self.processing_panel.set_status("")
+            logger.info(f"Image displayed: {file_path}")
         else:
-            self.histogram_widget.clear()
-            self.show_error(self.translator._("msg_error_load"))
+            self.processing_panel.set_status(self.translator._("msg_error_load"))
             self.status_label.showMessage(self.translator._("status_error"))
+
+    def _shared_display_bounds(self) -> tuple[float, float]:
+        """Return one display range shared by original and processed images."""
+        if self.original_scientific is None or self.processed_scientific is None:
+            return 0.0, 1.0
+        dtype = self.original_scientific.dtype
+        if np.issubdtype(dtype, np.integer):
+            limits = np.iinfo(dtype)
+            return float(limits.min), float(limits.max)
+        finite_min: float | None = None
+        finite_max: float | None = None
+        for image in (self.original_scientific, self.processed_scientific):
+            finite = image[np.isfinite(image)]
+            if finite.size == 0:
+                continue
+            image_min = float(np.min(finite))
+            image_max = float(np.max(finite))
+            finite_min = image_min if finite_min is None else min(finite_min, image_min)
+            finite_max = image_max if finite_max is None else max(finite_max, image_max)
+        if finite_min is None or finite_max is None:
+            return 0.0, 1.0
+        return finite_min, finite_max
+
+    @staticmethod
+    def _normalize_display(image: np.ndarray, lower: float, upper: float) -> np.ndarray:
+        """Convert one RGB scientific array using a shared display range."""
+        work = image.astype(np.float64, copy=False)
+        if lower == upper:
+            return np.full(image.shape, 128, dtype=np.uint8)
+        work = np.nan_to_num(work, nan=lower, posinf=upper, neginf=lower)
+        scale = max(abs(lower), abs(upper), 1.0)
+        scaled_lower = lower / scale
+        scaled_upper = upper / scale
+        normalized = np.clip(
+            (work / scale - scaled_lower) / (scaled_upper - scaled_lower),
+            0.0,
+            1.0,
+        )
+        return np.ascontiguousarray(np.rint(normalized * 255.0).astype(np.uint8))
+
+    def _capture_viewer_navigation(self) -> list[tuple[ImageViewer, float, int, int]]:
+        """Capture zoom and scroll positions before replacing viewer images."""
+        viewers = (
+            self.image_viewer,
+            self.processed_image_viewer,
+            self.comparison_original_viewer,
+            self.comparison_processed_viewer,
+        )
+        return [
+            (
+                viewer,
+                viewer.get_zoom(),
+                viewer.scroll_area.horizontalScrollBar().value(),
+                viewer.scroll_area.verticalScrollBar().value(),
+            )
+            for viewer in viewers
+        ]
+
+    def _restore_viewer_navigation(
+        self,
+        navigation: list[tuple[ImageViewer, float, int, int]],
+    ) -> None:
+        """Restore zoom and scroll positions after replacing viewer images."""
+        self._viewer_sync_guard = True
+        try:
+            for viewer, zoom, horizontal, vertical in navigation:
+                viewer.set_zoom(zoom)
+                viewer.scroll_area.horizontalScrollBar().setValue(horizontal)
+                viewer.scroll_area.verticalScrollBar().setValue(vertical)
+        finally:
+            self._viewer_sync_guard = False
+
+    def _update_scientific_views(self, preserve_navigation: bool = False) -> None:
+        """Refresh all display views from scientific original/current arrays."""
+        navigation = self._capture_viewer_navigation() if preserve_navigation else None
+        if self.original_scientific is None or self.processed_scientific is None:
+            self.image_viewer.clear()
+            self.processed_image_viewer.clear()
+            self.comparison_original_viewer.clear()
+            self.comparison_processed_viewer.clear()
+            return
+        lower, upper = self._shared_display_bounds()
+        original_rgb = ImageHandler.array_to_rgb(self.original_scientific)
+        processed_rgb = ImageHandler.array_to_rgb(self.processed_scientific)
+        original_display = self._normalize_display(original_rgb, lower, upper)
+        processed_display = self._normalize_display(processed_rgb, lower, upper)
+        self.image_viewer.set_image(original_display)
+        self.processed_image_viewer.set_image(processed_display)
+        self.comparison_original_viewer.set_image(original_display)
+        self.comparison_processed_viewer.set_image(processed_display)
+        if navigation is not None:
+            self._restore_viewer_navigation(navigation)
+
+    def _contrast_pivot(self, image: np.ndarray) -> float:
+        if np.issubdtype(image.dtype, np.integer):
+            limits = np.iinfo(image.dtype)
+            return float(limits.min) / 2.0 + float(limits.max) / 2.0
+        finite = image[np.isfinite(image)]
+        if finite.size == 0:
+            return 0.0
+        return float(np.min(finite)) / 2.0 + float(np.max(finite)) / 2.0
+
+    def _make_operation(self, name: str, parameters: dict) -> ProcessingOperation:
+        """Build one existing scientific operation from panel parameters."""
+        if self.pipeline is None:
+            raise InvalidOperationError(self.translator._("processing_no_image"))
+        current = self.pipeline.current
+        if name == "brightness":
+            return BrightnessOperation(parameters["delta"])
+        if name == "contrast":
+            return ContrastOperation(
+                parameters["factor"],
+                pivot=self._contrast_pivot(current),
+            )
+        if name == "gamma":
+            if np.issubdtype(current.dtype, np.floating):
+                return GammaOperation(
+                    parameters["gamma"],
+                    lower=parameters["lower"],
+                    upper=parameters["upper"],
+                )
+            return GammaOperation(parameters["gamma"])
+        if name == "invert":
+            if np.issubdtype(current.dtype, np.floating):
+                return InvertOperation(
+                    lower=parameters["lower"],
+                    upper=parameters["upper"],
+                )
+            return InvertOperation()
+        if name == "clahe":
+            return CLAHEOperation(
+                clip_limit=parameters["clip_limit"],
+                tile_grid_size=parameters["tile_grid_size"],
+            )
+        raise InvalidOperationError(f"Unknown processing operation: {name}")
+
+    def apply_processing(self, name: str, parameters: dict) -> None:
+        """Apply one selected operation atomically to the current pipeline."""
+        if self.pipeline is None:
+            self.processing_panel.set_status(self.translator._("processing_no_image"))
+            return
+        comparison_mode = self.comparison_mode_combo.currentData()
+        try:
+            operation = self._make_operation(name, parameters)
+            result = self.pipeline.apply(operation)
+        except ProcessingError as exc:
+            if name == "clahe" and (
+                self.pipeline.current.ndim != 2
+                or self.pipeline.current.dtype not in (np.dtype(np.uint8), np.dtype(np.uint16))
+            ):
+                message = self.translator._("processing_clahe_unsupported")
+            else:
+                message = f"{self.translator._('processing_error')}: {exc}"
+            self.processing_panel.set_status(message)
+            self.status_label.showMessage(message)
+            return
+        self.processed_scientific = result
+        self.histogram_widget.set_processed_image(result)
+        self._update_scientific_views(preserve_navigation=True)
+        if comparison_mode == "original":
+            processed_index = self.comparison_mode_combo.findData("processed")
+            if processed_index >= 0:
+                self.comparison_mode_combo.setCurrentIndex(processed_index)
+        if self.current_image_path is not None:
+            self.data_manager.add_processing_step(
+                self.current_image_path,
+                self.pipeline.history[-1].spec.name,
+                self.pipeline.history[-1].spec.to_dict()["parameters"],
+            )
+        self.processing_panel.set_status(self.translator._("status_ready"))
+
+    def reset_processing(self) -> None:
+        """Restore the pipeline and all views to the original scientific image."""
+        if self.pipeline is None:
+            self.processing_panel.set_status(self.translator._("processing_no_image"))
+            return
+        comparison_mode = self.comparison_mode_combo.currentData()
+        self.processed_scientific = self.pipeline.reset()
+        self.histogram_widget.set_processed_image(self.processed_scientific)
+        self._update_scientific_views(preserve_navigation=True)
+        if self.current_image_path is not None:
+            self.data_manager.clear_processing_history(self.current_image_path)
+        if comparison_mode == "original":
+            self.comparison_mode_combo.setCurrentIndex(
+                self.comparison_mode_combo.findData("original")
+            )
+        self.processing_panel.set_status(self.translator._("status_ready"))
 
     def on_zoom_changed(self, zoom: float):
         """Handle zoom level change."""
@@ -387,6 +709,7 @@ class MainWindow(QMainWindow):
             self.processing_panel.retranslate_ui()
         if hasattr(self.histogram_widget, "retranslate_ui"):
             self.histogram_widget.retranslate_ui()
+        self._retranslate_comparison()
 
     def on_about(self):
         """Show about dialog."""
@@ -409,5 +732,11 @@ class MainWindow(QMainWindow):
         # Cleanup resources
         self.image_handler.clear()
         self.data_manager.clear()
+        self.pipeline = None
+        self.original_scientific = None
+        self.processed_scientific = None
+        self.current_image_path = None
+        self.histogram_widget.clear()
+        self._update_scientific_views()
         logger.info("Resources cleaned up")
         event.accept()
