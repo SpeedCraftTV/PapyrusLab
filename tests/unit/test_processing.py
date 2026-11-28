@@ -1,6 +1,7 @@
 """Unit tests for the non-destructive processing engine."""
 
 import json
+from datetime import datetime
 
 import numpy as np
 import pytest
@@ -130,6 +131,109 @@ class TestProcessingPipeline:
 
         assert np.array_equal(pipeline.current, before)
         assert pipeline.history == history_before
+
+    def test_undo_redo_and_intermediate_checkout_reconstruct_from_original(self):
+        image = np.array([[2, 4]], dtype=np.uint16)
+        pipeline = ProcessingPipeline(image, source_sha256="abc123")
+
+        pipeline.apply_many([multiply(3), add(2)])
+        assert pipeline.active_step == 2
+        assert np.array_equal(pipeline.current, [[8, 14]])
+
+        pipeline.undo()
+        assert pipeline.active_step == 1
+        assert np.array_equal(pipeline.current, [[6, 12]])
+        assert pipeline.can_redo()
+
+        pipeline.checkout(0)
+        assert pipeline.active_step == 0
+        assert np.array_equal(pipeline.current, image)
+        pipeline.redo()
+        pipeline.redo()
+        assert np.array_equal(pipeline.current, [[8, 14]])
+
+        scientific = pipeline.scientific_history_as_dict()
+        assert scientific["source_sha256"] == "abc123"
+        assert scientific["active_step"] == 2
+        assert scientific["operations"][0]["operation_id"] == "multiply"
+        assert scientific["operations"][0]["input_shape"] == [1, 2]
+        assert scientific["operations"][0]["output_shape"] == [1, 2]
+        datetime.fromisoformat(scientific["operations"][0]["timestamp_utc"])
+
+    def test_new_operation_after_undo_invalidates_redo_branch(self):
+        pipeline = ProcessingPipeline(np.array([[2]], dtype=np.uint8))
+        pipeline.apply_many([add(1), multiply(3)])
+        pipeline.undo()
+
+        pipeline.apply(add(5))
+
+        assert pipeline.active_step == 2
+        assert not pipeline.can_redo()
+        assert [record.spec.name for record in pipeline.history] == ["add", "add"]
+        assert np.array_equal(pipeline.current, [[8]])
+
+    def test_failed_operation_after_undo_preserves_redo_branch_and_state(self):
+        pipeline = ProcessingPipeline(np.array([[2]], dtype=np.uint8))
+        pipeline.apply_many([add(1), multiply(3)])
+        pipeline.undo()
+        before = pipeline.current
+        history_before = pipeline.history
+        redo_before = pipeline.redo_history
+        failing = CallableOperation("failing", lambda image: (_ for _ in ()).throw(RuntimeError()))
+
+        with pytest.raises(OperationExecutionError):
+            pipeline.apply(failing)
+
+        np.testing.assert_array_equal(pipeline.current, before)
+        assert pipeline.history == history_before
+        assert pipeline.redo_history == redo_before
+        assert pipeline.can_redo()
+
+    def test_failed_reconstruction_is_atomic(self):
+        calls = 0
+
+        def flaky(image):
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                raise RuntimeError("reconstruction failure")
+            return image + 1
+
+        pipeline = ProcessingPipeline(np.array([[2]], dtype=np.uint8))
+        pipeline.apply(CallableOperation("flaky", flaky))
+        pipeline.undo()
+        before = pipeline.current
+
+        with pytest.raises(OperationExecutionError):
+            pipeline.redo()
+
+        np.testing.assert_array_equal(pipeline.current, before)
+        assert pipeline.active_step == 0
+        assert pipeline.can_redo()
+
+    @pytest.mark.parametrize(
+        "image",
+        [
+            np.array([[1]], dtype=np.uint8),
+            np.array([[1]], dtype=np.uint16),
+            np.array([[1.0]], dtype=np.float32),
+            np.array([[1.0]], dtype=np.float64),
+            np.array([[np.nan, np.inf]], dtype=np.float64),
+        ],
+    )
+    def test_history_transitions_preserve_dtype_shape_and_original(self, image):
+        pipeline = ProcessingPipeline(image)
+        original = pipeline.original
+        identity = CallableOperation("identity", lambda value: value.copy())
+
+        pipeline.apply(identity)
+        pipeline.undo()
+        pipeline.redo()
+
+        assert pipeline.current.dtype == image.dtype
+        assert pipeline.current.shape == image.shape
+        np.testing.assert_array_equal(pipeline.original, original)
+        np.testing.assert_array_equal(pipeline.current, image)
 
     def test_failed_batch_is_atomic(self):
         pipeline = ProcessingPipeline(np.array([[1, 2]], dtype=np.uint8))

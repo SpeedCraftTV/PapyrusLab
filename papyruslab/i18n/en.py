@@ -29,9 +29,13 @@ STRINGS = {
     "action_toggle_histogram": "Show Histogram",
     "tab_histogram": "Histogram",
     "tab_filters": "Filters",
+    "tab_history": "History",
     "action_actual_size": "Actual Size",
     "action_fullscreen": "Fullscreen",
     "action_toggle_sidebar": "Toggle Sidebar",
+    "history_title": "Scientific history",
+    "history_original": "0. Original image",
+    "history_redo_prefix": "[Redo] ",
     # Tools menu
     "action_language": "Language",
     "action_theme": "Theme",

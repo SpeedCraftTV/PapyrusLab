@@ -352,3 +352,112 @@ def test_processing_without_image_is_explicitly_reported(qapp):
 
     assert window.processing_panel.processing_status.text() == "No image is loaded."
     window.close()
+
+
+def test_history_ui_undo_redo_updates_image_histogram_and_metadata(qapp, tmp_path):
+    path = tmp_path / "source.png"
+    source = _write_gray_image(path)
+    window = MainWindow()
+    window.load_image(str(path))
+
+    assert window.history_widget.history_list.count() == 1
+    assert not window.action_undo.isEnabled()
+    assert not window.history_widget.redo_button.isEnabled()
+    assert not window.history_widget.reset_button.isEnabled()
+
+    _select_operation(window, "brightness")
+    window.processing_panel.slider_brightness.setValue(20)
+    window.processing_panel.btn_apply.click()
+    after_brightness = window.processed_scientific.copy()
+    _select_operation(window, "invert")
+    window.processing_panel.btn_apply.click()
+    after_invert = window.processed_scientific.copy()
+    assert window.history_widget.history_list.count() == 3
+    assert window.action_undo.isEnabled()
+    assert len(window.data_manager.get_processing_history(str(path))) == 2
+
+    window.comparison_mode_combo.setCurrentIndex(
+        window.comparison_mode_combo.findData("side_by_side")
+    )
+    window.action_undo.trigger()
+    np.testing.assert_array_equal(window.processed_scientific, after_brightness)
+    np.testing.assert_array_equal(window.original_scientific, source)
+    assert window.comparison_mode_combo.currentData() == "side_by_side"
+    assert window.action_redo.isEnabled()
+
+    window.action_redo.trigger()
+    np.testing.assert_array_equal(window.processed_scientific, after_invert)
+    assert not window.action_redo.isEnabled()
+    window.close()
+
+
+def test_history_stage_selection_and_branch_invalidation(qapp, tmp_path):
+    path = tmp_path / "source.png"
+    _write_gray_image(path)
+    window = MainWindow()
+    window.load_image(str(path))
+
+    _select_operation(window, "brightness")
+    window.processing_panel.slider_brightness.setValue(10)
+    window.processing_panel.btn_apply.click()
+    _select_operation(window, "contrast")
+    window.processing_panel.slider_contrast.setValue(20)
+    window.processing_panel.btn_apply.click()
+
+    window.history_widget.history_list.setCurrentRow(1)
+    assert window.pipeline.active_step == 1
+    assert window.action_redo.isEnabled()
+
+    _select_operation(window, "brightness")
+    window.processing_panel.slider_brightness.setValue(5)
+    window.processing_panel.btn_apply.click()
+    assert window.pipeline.active_step == 2
+    assert not window.action_redo.isEnabled()
+    assert window.history_widget.history_list.count() == 3
+    window.close()
+
+
+def test_history_language_and_reimport_create_independent_state(qapp, tmp_path):
+    first_path = tmp_path / "first.png"
+    second_path = tmp_path / "second.png"
+    _write_gray_image(first_path)
+    _write_gray_image(second_path)
+    window = MainWindow()
+    window.load_image(str(first_path))
+    _select_operation(window, "brightness")
+    window.processing_panel.slider_brightness.setValue(10)
+    window.processing_panel.btn_apply.click()
+
+    window.on_change_language()
+    assert window.tools_tabs.tabText(window.history_tab_index) == "Historique"
+    assert window.history_widget.undo_button.text() == "Annuler"
+    assert window.history_widget.history_list.count() == 2
+    window.on_change_language()
+    assert window.tools_tabs.tabText(window.history_tab_index) == "History"
+    assert window.history_widget.undo_button.text() == "Undo"
+
+    window.load_image(str(second_path))
+    assert window.pipeline.active_step == 0
+    assert window.history_widget.history_list.count() == 1
+    assert not window.action_undo.isEnabled()
+    assert window.data_manager.get_processing_history(str(second_path)) == []
+    window.close()
+
+
+def test_reopening_same_file_starts_a_new_active_history(qapp, tmp_path):
+    path = tmp_path / "source.png"
+    _write_gray_image(path)
+    window = MainWindow()
+    window.load_image(str(path))
+    _select_operation(window, "brightness")
+    window.processing_panel.slider_brightness.setValue(10)
+    window.processing_panel.btn_apply.click()
+    assert window.pipeline.active_step == 1
+
+    window.load_image(str(path))
+
+    assert window.pipeline.active_step == 0
+    assert window.pipeline.history == ()
+    assert window.data_manager.get_processing_history(str(path)) == []
+    assert not window.action_undo.isEnabled()
+    window.close()

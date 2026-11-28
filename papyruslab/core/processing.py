@@ -13,6 +13,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Callable, Iterable
 
@@ -176,14 +177,37 @@ class OperationRecord:
     input_dtype: str
     output_dtype: str
     dtype_policy: str
+    operation_id: str = ""
+    timestamp_utc: str = ""
+    input_shape: tuple[int, ...] = ()
+    output_shape: tuple[int, ...] = ()
+    non_finite_policy: str = "preserve"
+    source_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a serializable history entry."""
+        """Return the legacy serializable history entry."""
         return {
             "order": self.order,
             "input_dtype": self.input_dtype,
             "output_dtype": self.output_dtype,
             "dtype_policy": self.dtype_policy,
+            **self.spec.to_dict(),
+        }
+
+    def to_scientific_dict(self) -> dict[str, Any]:
+        """Return the complete immutable scientific history entry."""
+        return {
+            "order": self.order,
+            "operation": self.operation_id or self.spec.name,
+            "operation_id": self.operation_id or self.spec.name,
+            "timestamp_utc": self.timestamp_utc,
+            "input_dtype": self.input_dtype,
+            "output_dtype": self.output_dtype,
+            "input_shape": list(self.input_shape),
+            "output_shape": list(self.output_shape),
+            "dtype_policy": self.dtype_policy,
+            "non_finite_policy": self.non_finite_policy,
+            "source_sha256": self.source_sha256,
             **self.spec.to_dict(),
         }
 
@@ -203,20 +227,41 @@ class ProcessingPipeline:
         original: np.ndarray,
         *,
         non_finite_policy: str = "preserve",
+        source_sha256: str | None = None,
     ) -> None:
         if non_finite_policy not in {"preserve", "reject"}:
             raise InvalidOperationError("non_finite_policy must be either 'preserve' or 'reject'")
         _validate_image_array(original, allow_non_finite=non_finite_policy == "preserve")
         self._non_finite_policy = non_finite_policy
+        if source_sha256 is not None and (not isinstance(source_sha256, str) or not source_sha256):
+            raise InvalidOperationError("source_sha256 must be a non-empty string or None")
+        self._source_sha256 = source_sha256
         self._original = np.array(original, copy=True, order="K")
         self._original.setflags(write=False)
         self._current = np.array(original, copy=True, order="K")
+        self._operations: list[ProcessingOperation] = []
         self._history: list[OperationRecord] = []
+        self._cursor = 0
 
     @property
     def non_finite_policy(self) -> str:
         """Return the configured NaN/Inf policy."""
         return self._non_finite_policy
+
+    @property
+    def source_sha256(self) -> str | None:
+        """Return the source identity supplied for this pipeline."""
+        return self._source_sha256
+
+    @property
+    def active_step(self) -> int:
+        """Return the active step, where zero is the original image."""
+        return self._cursor
+
+    @property
+    def total_steps(self) -> int:
+        """Return the number of operations in the current branch."""
+        return len(self._operations)
 
     @property
     def original(self) -> np.ndarray:
@@ -230,8 +275,26 @@ class ProcessingPipeline:
 
     @property
     def history(self) -> tuple[OperationRecord, ...]:
-        """Return an immutable view of committed operation records."""
+        """Return immutable records up to the active step."""
+        return tuple(self._history[: self._cursor])
+
+    @property
+    def redo_history(self) -> tuple[OperationRecord, ...]:
+        """Return immutable records available for redo."""
+        return tuple(self._history[self._cursor :])
+
+    @property
+    def timeline(self) -> tuple[OperationRecord, ...]:
+        """Return the active branch, including records available for redo."""
         return tuple(self._history)
+
+    def can_undo(self) -> bool:
+        """Return whether an earlier step is available."""
+        return self._cursor > 0
+
+    def can_redo(self) -> bool:
+        """Return whether a later step is available."""
+        return self._cursor < len(self._operations)
 
     def apply(self, operation: ProcessingOperation) -> np.ndarray:
         """Apply one operation atomically and return the new current result."""
@@ -256,25 +319,61 @@ class ProcessingPipeline:
         new_records: list[OperationRecord] = []
         for operation, spec in zip(operations_list, operation_specs, strict=True):
             input_dtype = str(working.dtype)
+            input_shape = tuple(working.shape)
             working = self._execute(operation, spec, working)
             new_records.append(
                 OperationRecord(
-                    len(self._history) + len(new_records) + 1,
+                    self._cursor + len(new_records) + 1,
                     spec,
                     input_dtype,
                     str(working.dtype),
                     "preserve" if operation.preserve_dtype else "explicit",
+                    operation_id=spec.name,
+                    timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                    input_shape=input_shape,
+                    output_shape=tuple(working.shape),
+                    non_finite_policy=self._non_finite_policy,
+                    source_sha256=self._source_sha256,
                 )
             )
 
+        branch_operations = self._operations[: self._cursor]
+        branch_history = self._history[: self._cursor]
+        self._operations = branch_operations + operations_list
+        self._history = branch_history + new_records
+        self._cursor += len(new_records)
         self._current = working
-        self._history.extend(new_records)
         return self.current
 
     def reset(self) -> np.ndarray:
-        """Restore the current result to the original data and clear history."""
+        """Restore the original data and clear the active and redo branches."""
         self._current = np.array(self._original, copy=True, order="K")
+        self._operations.clear()
         self._history.clear()
+        self._cursor = 0
+        return self.current
+
+    def undo(self) -> np.ndarray:
+        """Move one step backward and reconstruct the selected result."""
+        if not self.can_undo():
+            raise InvalidOperationError("No operation is available to undo")
+        return self.checkout(self._cursor - 1)
+
+    def redo(self) -> np.ndarray:
+        """Move one step forward and reconstruct the selected result."""
+        if not self.can_redo():
+            raise InvalidOperationError("No operation is available to redo")
+        return self.checkout(self._cursor + 1)
+
+    def checkout(self, step: int) -> np.ndarray:
+        """Reconstruct and activate a step in the current operation branch."""
+        if type(step) is not int or step < 0 or step > len(self._operations):
+            raise InvalidOperationError("History step is outside the available range")
+        if step == self._cursor:
+            return self.current
+        reconstructed = self._reconstruct(step)
+        self._current = reconstructed
+        self._cursor = step
         return self.current
 
     def history_as_dict(self) -> list[dict[str, Any]]:
@@ -284,6 +383,32 @@ class ProcessingPipeline:
     def history_as_json(self) -> str:
         """Serialize the operation history as deterministic JSON."""
         return json.dumps(self.history_as_dict(), allow_nan=False, sort_keys=True)
+
+    def scientific_history_as_dict(self) -> dict[str, Any]:
+        """Return complete active-branch and redo metadata."""
+        return {
+            "source_sha256": self._source_sha256,
+            "original_dtype": str(self._original.dtype),
+            "original_shape": list(self._original.shape),
+            "non_finite_policy": self._non_finite_policy,
+            "active_step": self._cursor,
+            "operations": [record.to_scientific_dict() for record in self._history],
+        }
+
+    def scientific_history_as_json(self) -> str:
+        """Serialize complete scientific history deterministically."""
+        return json.dumps(self.scientific_history_as_dict(), allow_nan=False, sort_keys=True)
+
+    def _reconstruct(self, step: int) -> np.ndarray:
+        """Rebuild a step from the protected original without committing state."""
+        working = np.array(self._original, copy=True, order="K")
+        for operation, record in zip(
+            self._operations[:step],
+            self._history[:step],
+            strict=True,
+        ):
+            working = self._execute(operation, record.spec, working)
+        return working
 
     def _execute(
         self,

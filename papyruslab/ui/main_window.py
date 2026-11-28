@@ -55,6 +55,7 @@ from papyruslab.i18n.translator import Translator
 from papyruslab.ui.styles import DARK_THEME
 from papyruslab.ui.widgets.file_explorer import FileExplorer
 from papyruslab.ui.widgets.histogram_widget import HistogramWidget
+from papyruslab.ui.widgets.history_widget import HistoryWidget
 from papyruslab.ui.widgets.image_viewer import ImageViewer
 from papyruslab.ui.widgets.processing_panel import ProcessingPanel
 
@@ -194,6 +195,7 @@ class MainWindow(QMainWindow):
 
         self.histogram_widget = HistogramWidget(self.translator)
         self.processing_panel = ProcessingPanel(self.translator)
+        self.history_widget = HistoryWidget(self.translator)
         self.tools_tabs = QTabWidget()
         self.histogram_tab_index = self.tools_tabs.addTab(
             self._scrollable_panel(self.histogram_widget),
@@ -202,6 +204,10 @@ class MainWindow(QMainWindow):
         self.processing_tab_index = self.tools_tabs.addTab(
             self._scrollable_panel(self.processing_panel),
             self.translator._("tab_filters"),
+        )
+        self.history_tab_index = self.tools_tabs.addTab(
+            self._scrollable_panel(self.history_widget),
+            self.translator._("tab_history"),
         )
         self.tools_tabs.setMinimumWidth(260)
         self.processing_panel.setMinimumWidth(self.histogram_widget.minimumWidth())
@@ -315,6 +321,19 @@ class MainWindow(QMainWindow):
         self.action_exit.triggered.connect(self.close)
         file_menu.addAction(self.action_exit)
 
+        edit_menu = self.menuBar().addMenu(self.tr(self.translator._("menu_edit")))
+        self.edit_menu = edit_menu
+        self.action_undo = QAction(self.tr(self.translator._("action_undo")))
+        self.action_undo.setShortcut(QKeySequence.StandardKey.Undo)
+        self.action_undo.triggered.connect(self.undo_processing)
+        self.action_undo.setEnabled(False)
+        edit_menu.addAction(self.action_undo)
+        self.action_redo = QAction(self.tr(self.translator._("action_redo")))
+        self.action_redo.setShortcut(QKeySequence.StandardKey.Redo)
+        self.action_redo.triggered.connect(self.redo_processing)
+        self.action_redo.setEnabled(False)
+        edit_menu.addAction(self.action_redo)
+
         # View menu
         view_menu = self.menuBar().addMenu(self.tr(self.translator._("menu_view")))
         self.file_menu = file_menu
@@ -392,6 +411,10 @@ class MainWindow(QMainWindow):
         self.image_viewer.zoom_changed.connect(self.on_zoom_changed)
         self.processing_panel.apply_requested.connect(self.apply_processing)
         self.processing_panel.reset_requested.connect(self.reset_processing)
+        self.history_widget.undo_requested.connect(self.undo_processing)
+        self.history_widget.redo_requested.connect(self.redo_processing)
+        self.history_widget.reset_requested.connect(self.reset_processing)
+        self.history_widget.stage_selected.connect(self.select_history_step)
 
     def toggle_histogram(self, visible: bool):
         """Show or hide the histogram without recalculating scientific data."""
@@ -441,8 +464,16 @@ class MainWindow(QMainWindow):
                 self.status_label.showMessage(self.translator._("status_error"))
                 return
             bit_depth = self.image_handler.get_image_info().get("bit_depth", 8)
-            self.data_manager.register_image(file_path, img_array, bit_depth)
-            self.pipeline = ProcessingPipeline(img_array)
+            self.data_manager.register_image(
+                file_path,
+                img_array,
+                bit_depth,
+                source_sha256=self.image_handler.file_hash,
+            )
+            self.pipeline = ProcessingPipeline(
+                img_array,
+                source_sha256=self.image_handler.file_hash,
+            )
             self.original_scientific = self.pipeline.original
             self.processed_scientific = self.pipeline.current
             self.current_image_path = file_path
@@ -452,6 +483,7 @@ class MainWindow(QMainWindow):
             self.histogram_widget.set_image(self.original_scientific)
             self.histogram_widget.set_processed_image(self.processed_scientific)
             self._update_scientific_views()
+            self._refresh_history_ui()
 
             info = self.image_handler.get_image_info()
             self.status_label.showMessage(
@@ -628,12 +660,8 @@ class MainWindow(QMainWindow):
             processed_index = self.comparison_mode_combo.findData("processed")
             if processed_index >= 0:
                 self.comparison_mode_combo.setCurrentIndex(processed_index)
-        if self.current_image_path is not None:
-            self.data_manager.add_processing_step(
-                self.current_image_path,
-                self.pipeline.history[-1].spec.name,
-                self.pipeline.history[-1].spec.to_dict()["parameters"],
-            )
+        self._sync_history_to_data_manager()
+        self._refresh_history_ui()
         self.processing_panel.set_status(self.translator._("status_ready"))
 
     def reset_processing(self) -> None:
@@ -645,13 +673,85 @@ class MainWindow(QMainWindow):
         self.processed_scientific = self.pipeline.reset()
         self.histogram_widget.set_processed_image(self.processed_scientific)
         self._update_scientific_views(preserve_navigation=True)
-        if self.current_image_path is not None:
-            self.data_manager.clear_processing_history(self.current_image_path)
+        self._sync_history_to_data_manager()
+        self._refresh_history_ui()
         if comparison_mode == "original":
             self.comparison_mode_combo.setCurrentIndex(
                 self.comparison_mode_combo.findData("original")
             )
         self.processing_panel.set_status(self.translator._("status_ready"))
+
+    def undo_processing(self) -> None:
+        """Undo one scientific operation and refresh every dependent view."""
+        if self.pipeline is None:
+            return
+        try:
+            self.processed_scientific = self.pipeline.undo()
+        except ProcessingError as exc:
+            self._report_history_error(exc)
+            return
+        self._refresh_after_history_transition()
+
+    def redo_processing(self) -> None:
+        """Redo one scientific operation and refresh every dependent view."""
+        if self.pipeline is None:
+            return
+        try:
+            self.processed_scientific = self.pipeline.redo()
+        except ProcessingError as exc:
+            self._report_history_error(exc)
+            return
+        self._refresh_after_history_transition()
+
+    def select_history_step(self, step: int) -> None:
+        """Activate a selected original, active, or redo history step."""
+        if self.pipeline is None:
+            return
+        try:
+            self.processed_scientific = self.pipeline.checkout(step)
+        except ProcessingError as exc:
+            self._report_history_error(exc)
+            return
+        self._refresh_after_history_transition()
+
+    def _refresh_after_history_transition(self) -> None:
+        """Refresh scientific data, displays, histogram, and history metadata."""
+        self.histogram_widget.set_processed_image(self.processed_scientific)
+        self._update_scientific_views(preserve_navigation=True)
+        self._sync_history_to_data_manager()
+        self._refresh_history_ui()
+        self.processing_panel.set_status(self.translator._("status_ready"))
+
+    def _report_history_error(self, error: ProcessingError) -> None:
+        message = f"{self.translator._('processing_error')}: {error}"
+        self.processing_panel.set_status(message)
+        self.status_label.showMessage(message)
+
+    def _sync_history_to_data_manager(self) -> None:
+        if self.pipeline is None or self.current_image_path is None:
+            return
+        self.data_manager.set_processing_history(
+            self.current_image_path,
+            [record.to_scientific_dict() for record in self.pipeline.history],
+        )
+
+    def _refresh_history_ui(self) -> None:
+        if self.pipeline is None:
+            self.history_widget.clear()
+            self.action_undo.setEnabled(False)
+            self.action_redo.setEnabled(False)
+            return
+        self.history_widget.set_history(
+            [record.to_scientific_dict() for record in self.pipeline.timeline],
+            self.pipeline.active_step,
+        )
+        self.history_widget.set_command_state(
+            self.pipeline.can_undo(),
+            self.pipeline.can_redo(),
+            True,
+        )
+        self.action_undo.setEnabled(self.pipeline.can_undo())
+        self.action_redo.setEnabled(self.pipeline.can_redo())
 
     def on_zoom_changed(self, zoom: float):
         """Handle zoom level change."""
@@ -673,6 +773,8 @@ class MainWindow(QMainWindow):
         self.action_open.setText(self.translator._("action_open"))
         self.action_open_folder.setText(self.translator._("action_open_folder"))
         self.action_exit.setText(self.translator._("action_exit"))
+        self.action_undo.setText(self.translator._("action_undo"))
+        self.action_redo.setText(self.translator._("action_redo"))
 
         self.action_zoom_in.setText(self.translator._("action_zoom_in"))
         self.action_zoom_out.setText(self.translator._("action_zoom_out"))
@@ -684,6 +786,7 @@ class MainWindow(QMainWindow):
 
         # Update menu titles without recreating actions or toolbar bindings.
         self.file_menu.setTitle(self.translator._("menu_file"))
+        self.edit_menu.setTitle(self.translator._("menu_edit"))
         self.view_menu.setTitle(self.translator._("menu_view"))
         self.tools_menu.setTitle(self.translator._("menu_tools"))
         self.help_menu.setTitle(self.translator._("menu_help"))
@@ -694,6 +797,10 @@ class MainWindow(QMainWindow):
         self.tools_tabs.setTabText(
             self.processing_tab_index,
             self.translator._("tab_filters"),
+        )
+        self.tools_tabs.setTabText(
+            self.history_tab_index,
+            self.translator._("tab_history"),
         )
 
         # Update status bar
@@ -709,6 +816,8 @@ class MainWindow(QMainWindow):
             self.processing_panel.retranslate_ui()
         if hasattr(self.histogram_widget, "retranslate_ui"):
             self.histogram_widget.retranslate_ui()
+        if hasattr(self.history_widget, "retranslate_ui"):
+            self.history_widget.retranslate_ui()
         self._retranslate_comparison()
 
     def on_about(self):
@@ -737,6 +846,7 @@ class MainWindow(QMainWindow):
         self.processed_scientific = None
         self.current_image_path = None
         self.histogram_widget.clear()
+        self.history_widget.clear()
         self._update_scientific_views()
         logger.info("Resources cleaned up")
         event.accept()

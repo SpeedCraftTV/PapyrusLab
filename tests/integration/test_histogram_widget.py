@@ -108,15 +108,17 @@ def test_main_window_tools_tabs_preserve_histogram_state_and_translate(qapp):
     window.histogram_widget.set_image(image)
     result = window.histogram_widget.result
 
-    assert window.tools_tabs.count() == 2
+    assert window.tools_tabs.count() == 3
     assert window.tools_tabs.tabText(window.histogram_tab_index) == "Histogram"
     assert window.tools_tabs.tabText(window.processing_tab_index) == "Filters"
+    assert window.tools_tabs.tabText(window.history_tab_index) == "History"
 
     window.tools_tabs.setCurrentIndex(window.processing_tab_index)
     assert window.histogram_widget.result is result
     window.on_change_language()
     assert window.tools_tabs.tabText(window.histogram_tab_index) == "Histogramme"
     assert window.tools_tabs.tabText(window.processing_tab_index) == "Filtres"
+    assert window.tools_tabs.tabText(window.history_tab_index) == "Historique"
     assert window.histogram_widget.result is result
     window.close()
 

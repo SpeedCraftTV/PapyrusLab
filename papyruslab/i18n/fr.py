@@ -29,9 +29,13 @@ STRINGS = {
     "action_toggle_histogram": "Afficher l'histogramme",
     "tab_histogram": "Histogramme",
     "tab_filters": "Filtres",
+    "tab_history": "Historique",
     "action_actual_size": "Taille réelle",
     "action_fullscreen": "Plein écran",
     "action_toggle_sidebar": "Basculer la barre latérale",
+    "history_title": "Historique scientifique",
+    "history_original": "0. Image originale",
+    "history_redo_prefix": "[Rétablir] ",
     # Tools menu
     "action_language": "Langue",
     "action_theme": "Thème",
