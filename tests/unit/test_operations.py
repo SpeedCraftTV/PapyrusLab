@@ -5,7 +5,7 @@ import json
 import numpy as np
 import pytest
 
-from papyruslab.core.operations import BrightnessOperation, ContrastOperation
+from papyruslab.core.operations import BrightnessOperation, ContrastOperation, GammaOperation
 from papyruslab.core.processing import (
     InvalidImageError,
     InvalidOperationError,
@@ -337,3 +337,256 @@ def test_original_data_is_not_modified():
     np.testing.assert_array_equal(image, before)
     np.testing.assert_array_equal(pipeline.original, before)
     np.testing.assert_array_equal(pipeline.current, [[0, 72, 255]])
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32, np.float64])
+def test_gamma_one_is_neutral_for_all_supported_dtypes(dtype):
+    image = np.array([[0, 1, 127, 255]], dtype=dtype)
+    if np.issubdtype(image.dtype, np.floating):
+        operation = GammaOperation(1, lower=0, upper=255)
+    else:
+        operation = GammaOperation(1)
+
+    result = operation.apply(image)
+
+    assert result.dtype == image.dtype
+    np.testing.assert_array_equal(result, image)
+
+
+def test_gamma_less_than_one_uses_direct_gamma_convention():
+    image = np.array([[0.0, 0.25, 1.0]], dtype=np.float64)
+
+    result = GammaOperation(0.5, lower=0, upper=1).apply(image)
+
+    np.testing.assert_allclose(result, np.array([[0.0, 0.5, 1.0]]))
+
+
+def test_gamma_greater_than_one_darkens_intermediate_values():
+    image = np.array([[0.0, 0.5, 1.0]], dtype=np.float64)
+
+    result = GammaOperation(2, lower=0, upper=1).apply(image)
+
+    np.testing.assert_allclose(result, np.array([[0.0, 0.25, 1.0]]))
+
+
+def test_gamma_uint8_default_domain_has_independent_expected_values():
+    image = np.array([[0, 64, 255]], dtype=np.uint8)
+
+    result = GammaOperation(2).apply(image)
+
+    np.testing.assert_array_equal(result, np.array([[0, 16, 255]], dtype=np.uint8))
+
+
+def test_gamma_uint16_preserves_depth_and_rounds_results():
+    image = np.array([[0, 16384, 65535]], dtype=np.uint16)
+
+    result = GammaOperation(0.5).apply(image)
+
+    expected = np.array([[0, 32768, 65535]], dtype=np.uint16)
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_gamma_preserves_bounds_and_is_monotone():
+    image = np.array([0.0, 0.25, 0.5, 0.75, 1.0], dtype=np.float64).reshape(1, -1)
+
+    result = GammaOperation(2, lower=0, upper=1).apply(image)
+
+    assert result[0, 0] == 0
+    assert result[0, -1] == 1
+    assert np.all(np.diff(result[0]) >= 0)
+
+
+def test_gamma_preserves_asymmetric_domain_endpoints_exactly():
+    image = np.array([[-1e16, 1.0]], dtype=np.float64)
+
+    result = GammaOperation(2, lower=-1e16, upper=1.0).apply(image)
+
+    np.testing.assert_array_equal(result, image)
+
+
+def test_gamma_preserves_both_endpoints_on_asymmetric_rgb_domain():
+    image = np.array(
+        [[[-1e16, 0.0, 1.0], [1.0, -1e16, 0.0]]],
+        dtype=np.float64,
+    )
+
+    result = GammaOperation(0.5, lower=-1e16, upper=1.0).apply(image)
+
+    np.testing.assert_array_equal(result[0, 0, 0], -1e16)
+    np.testing.assert_array_equal(result[0, 0, 2], 1.0)
+    np.testing.assert_array_equal(result[0, 1, 0], 1.0)
+    np.testing.assert_array_equal(result[0, 1, 1], -1e16)
+
+
+def test_gamma_accepts_representable_extreme_float_domain():
+    image = np.array([[-1e300, 1e300]], dtype=np.float64)
+
+    result = GammaOperation(2, lower=-1e300, upper=1e300).apply(image)
+
+    np.testing.assert_array_equal(result, image)
+
+
+def test_gamma_rejects_float_domain_with_unrepresentable_width():
+    with pytest.raises(InvalidOperationError):
+        GammaOperation(2, lower=-1e308, upper=1e308).apply(np.array([[0.0]], dtype=np.float64))
+
+
+def test_gamma_with_small_positive_gamma_remains_finite_and_monotone():
+    image = np.array([[0.0, 1e-300, 0.5, 1.0]], dtype=np.float64)
+
+    result = GammaOperation(float(np.nextafter(0.0, 1.0)), lower=0, upper=1).apply(image)
+
+    assert np.isfinite(result).all()
+    assert result[0, 0] == 0.0
+    assert result[0, -1] == 1.0
+    assert np.all(np.diff(result[0]) >= 0)
+
+
+def test_gamma_constant_rgb_image_preserves_shape_and_channels():
+    image = np.full((2, 3, 3), 64, dtype=np.uint8)
+
+    result = GammaOperation(2).apply(image)
+
+    assert result.shape == image.shape
+    np.testing.assert_array_equal(result, np.full_like(image, 16))
+
+
+def test_gamma_requires_explicit_domain_for_float_images():
+    with pytest.raises(InvalidOperationError):
+        GammaOperation(2).apply(np.array([[0.0, 1.0]], dtype=np.float32))
+
+
+def test_gamma_supports_explicit_negative_float_domain():
+    image = np.array([[-2.0, -1.0, 0.0]], dtype=np.float64)
+
+    result = GammaOperation(2, lower=-2, upper=0).apply(image)
+
+    np.testing.assert_allclose(result, np.array([[-2.0, -1.5, 0.0]]))
+
+
+def test_gamma_rejects_finite_pixels_outside_domain():
+    image = np.array([[-0.1, 0.5, 1.0]], dtype=np.float64)
+
+    with pytest.raises(InvalidImageError):
+        GammaOperation(2, lower=0, upper=1).apply(image)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: GammaOperation(0),
+        lambda: GammaOperation(-1),
+        lambda: GammaOperation(np.nan),
+        lambda: GammaOperation(np.inf),
+        lambda: GammaOperation(10**1000),
+        lambda: GammaOperation(2, lower=0),
+        lambda: GammaOperation(2, lower=1, upper=1),
+        lambda: GammaOperation(2, lower=np.nan, upper=1),
+        lambda: GammaOperation(2, lower=0, upper=np.inf),
+        lambda: GammaOperation(2, lower=1e308, upper=-1e308),
+        lambda: GammaOperation(True),
+    ],
+)
+def test_gamma_rejects_invalid_parameters(factory):
+    with pytest.raises(InvalidOperationError):
+        factory()
+
+
+def test_gamma_rejects_float32_domain_outside_dtype_range():
+    with pytest.raises(InvalidOperationError):
+        GammaOperation(2, lower=-1e308, upper=1e308).apply(np.array([[0.0]], dtype=np.float32))
+
+
+def test_gamma_preserves_non_finite_values_when_allowed():
+    image = np.array([[np.nan, np.inf, -np.inf, 0.25]], dtype=np.float64)
+    pipeline = ProcessingPipeline(image, non_finite_policy="preserve")
+
+    result = pipeline.apply(GammaOperation(2, lower=0, upper=1))
+
+    assert np.isnan(result[0, 0])
+    assert np.isposinf(result[0, 1])
+    assert np.isneginf(result[0, 2])
+    assert result[0, 3] == 0.0625
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.float32, np.float64])
+def test_gamma_preserves_rgba_alpha(dtype):
+    image = np.zeros((1, 2, 4), dtype=dtype)
+    image[..., :3] = 64
+    image[..., 3] = 42 if np.issubdtype(image.dtype, np.integer) else 0.25
+    operation = GammaOperation(2) if dtype == np.uint16 else GammaOperation(2, lower=0, upper=255)
+
+    result = operation.apply(image)
+
+    np.testing.assert_array_equal(result[..., 3], image[..., 3])
+    assert result.shape == image.shape
+
+
+def test_gamma_is_reproducible_and_recorded_in_history():
+    image = np.array([[0, 64, 255]], dtype=np.uint8)
+    first = ProcessingPipeline(image)
+    second = ProcessingPipeline(image)
+
+    first_result = first.apply(GammaOperation(2))
+    second_result = second.apply(GammaOperation(2))
+
+    np.testing.assert_array_equal(first_result, second_result)
+    assert first.history_as_dict() == [
+        {
+            "order": 1,
+            "input_dtype": "uint8",
+            "output_dtype": "uint8",
+            "dtype_policy": "preserve",
+            "name": "gamma",
+            "parameters": {
+                "domain_mode": "dtype_fixed",
+                "gamma": 2,
+                "lower": None,
+                "upper": None,
+            },
+        }
+    ]
+    assert json.loads(first.history_as_json()) == first.history_as_dict()
+
+
+def test_gamma_combines_with_brightness_and_contrast_in_order():
+    image = np.array([[64]], dtype=np.uint8)
+    pipeline = ProcessingPipeline(image)
+
+    result = pipeline.apply_many(
+        [
+            BrightnessOperation(64),
+            ContrastOperation(0.5, pivot=128),
+            GammaOperation(2),
+        ]
+    )
+
+    np.testing.assert_array_equal(result, [[64]])
+
+
+def test_gamma_apply_many_is_atomic_on_domain_error():
+    image = np.array([[100]], dtype=np.float32)
+    pipeline = ProcessingPipeline(image)
+
+    with pytest.raises(InvalidImageError):
+        pipeline.apply_many(
+            [
+                BrightnessOperation(1),
+                GammaOperation(2, lower=0, upper=1),
+            ]
+        )
+
+    np.testing.assert_array_equal(pipeline.current, image)
+    assert pipeline.history == ()
+
+
+def test_gamma_reset_restores_original():
+    image = np.array([[64, 128]], dtype=np.uint8)
+    pipeline = ProcessingPipeline(image)
+    pipeline.apply(GammaOperation(2))
+
+    reset = pipeline.reset()
+
+    np.testing.assert_array_equal(reset, image)
+    np.testing.assert_array_equal(pipeline.current, image)
+    assert pipeline.history == ()

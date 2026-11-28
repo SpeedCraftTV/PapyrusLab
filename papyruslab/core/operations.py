@@ -213,3 +213,137 @@ class ContrastOperation(ProcessingOperation):
             lambda values: pivot + factor * (values - pivot),
             "ContrastOperation",
         )
+
+
+class GammaOperation(ProcessingOperation):
+    """Apply scientific gamma correction over an explicit intensity domain.
+
+    The convention is ``normalized = (input - lower) / (upper - lower)``,
+    ``corrected = normalized ** gamma``, then
+    ``output = lower + corrected * (upper - lower)``. This implementation
+    uses gamma directly, not ``1 / gamma``. Integer images use fixed domains
+    based on their dtype by default; floating-point images require explicit
+    finite bounds.
+    """
+
+    def __init__(
+        self,
+        gamma: int | float,
+        *,
+        lower: int | float | None = None,
+        upper: int | float | None = None,
+    ) -> None:
+        _validate_real_parameter("gamma", gamma)
+        if gamma <= 0:
+            raise InvalidOperationError("gamma must be greater than zero")
+        if (lower is None) != (upper is None):
+            raise InvalidOperationError("lower and upper must be provided together")
+        if lower is not None and upper is not None:
+            _validate_real_parameter("lower", lower)
+            _validate_real_parameter("upper", upper)
+            self._validate_interval(lower, upper)
+            domain_mode = "explicit"
+        else:
+            domain_mode = "dtype_fixed"
+        self._spec = OperationSpec(
+            "gamma",
+            {
+                "gamma": gamma,
+                "lower": lower,
+                "upper": upper,
+                "domain_mode": domain_mode,
+            },
+        )
+
+    @staticmethod
+    def _validate_interval(lower: int | float, upper: int | float) -> None:
+        """Validate that the interval is finite and representable in float64."""
+        with np.errstate(over="ignore", invalid="ignore"):
+            width = np.float64(upper) - np.float64(lower)
+        if not np.isfinite(width) or width <= 0:
+            raise InvalidOperationError(
+                "The gamma domain must have a positive finite float64 width"
+            )
+
+    def _resolve_domain(self, dtype: np.dtype) -> tuple[float, float]:
+        """Resolve and validate the domain for an image dtype."""
+        parameters = self._spec.parameters
+        lower = parameters["lower"]
+        upper = parameters["upper"]
+        if parameters["domain_mode"] == "dtype_fixed":
+            if dtype == np.dtype(np.uint8):
+                return 0.0, 255.0
+            if dtype == np.dtype(np.uint16):
+                return 0.0, 65535.0
+            raise InvalidOperationError(
+                "Floating-point gamma correction requires explicit lower and upper bounds"
+            )
+
+        if lower is None or upper is None:
+            raise InvalidOperationError("An explicit gamma domain requires both bounds")
+        lower_float = float(lower)
+        upper_float = float(upper)
+        if np.issubdtype(dtype, np.integer):
+            integer_limits = np.iinfo(dtype)
+            if lower_float < integer_limits.min or upper_float > integer_limits.max:
+                raise InvalidOperationError(
+                    f"Gamma domain must fit within the {dtype} intensity range"
+                )
+        else:
+            float_limits = np.finfo(dtype)
+            if lower_float < float_limits.min or upper_float > float_limits.max:
+                raise InvalidOperationError(
+                    f"Gamma domain must fit within the {dtype} intensity range"
+                )
+        return lower_float, upper_float
+
+    @staticmethod
+    def _validate_domain_pixels(
+        image: np.ndarray,
+        lower: float,
+        upper: float,
+    ) -> None:
+        """Reject finite color pixels outside the declared domain."""
+        channels = image if image.ndim == 2 else image[..., :3]
+        finite_mask = np.isfinite(channels) if np.issubdtype(channels.dtype, np.inexact) else None
+        if finite_mask is None:
+            finite_mask = np.ones(channels.shape, dtype=bool)
+        finite_values = channels[finite_mask].astype(np.float64, copy=False)
+        if ((finite_values < lower) | (finite_values > upper)).any():
+            raise InvalidImageError("Finite image values fall outside the gamma domain")
+
+    @property
+    def spec(self) -> OperationSpec:
+        """Return the serializable gamma specification."""
+        return self._spec
+
+    def validate_input(self, image: np.ndarray) -> None:
+        """Validate the image contract and every finite pixel against its domain."""
+        super().validate_input(image)
+        _validate_image_for_operation(image)
+        lower, upper = self._resolve_domain(image.dtype)
+        self._validate_domain_pixels(image, lower, upper)
+
+    def apply(self, image: np.ndarray) -> np.ndarray:
+        """Apply gamma correction using the declared intensity domain."""
+        self.validate_input(image)
+        gamma = self._spec.parameters["gamma"]
+        if gamma == 1:
+            return np.array(image, copy=True, order="K")
+        lower, upper = self._resolve_domain(image.dtype)
+        width = upper - lower
+
+        def transform(values: np.ndarray) -> np.ndarray:
+            with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+                normalized = (values - lower) / width
+                normalized = np.clip(normalized, 0.0, 1.0)
+                corrected = np.power(normalized, gamma)
+                transformed = (1.0 - corrected) * lower + corrected * upper
+            transformed = np.where(values == lower, lower, transformed)
+            return np.where(values == upper, upper, transformed)
+
+        return _transform_channels(
+            image,
+            transform,
+            "GammaOperation",
+        )
