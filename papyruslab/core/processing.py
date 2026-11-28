@@ -283,7 +283,7 @@ class ProcessingPipeline:
 
     def history_as_json(self) -> str:
         """Serialize the operation history as deterministic JSON."""
-        return json.dumps(self.history_as_dict(), sort_keys=True)
+        return json.dumps(self.history_as_dict(), allow_nan=False, sort_keys=True)
 
     def _execute(
         self,
