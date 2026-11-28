@@ -12,10 +12,30 @@ from papyruslab.core.constants import (
 )
 from papyruslab.core.data_manager import DataManager
 from papyruslab.core.image_handler import ImageHandler
+from papyruslab.core.processing import (
+    CallableOperation,
+    InvalidImageError,
+    InvalidOperationError,
+    OperationExecutionError,
+    OperationRecord,
+    OperationSpec,
+    ProcessingError,
+    ProcessingOperation,
+    ProcessingPipeline,
+)
 
 __all__ = [
     "DataManager",
     "ImageHandler",
+    "ProcessingError",
+    "InvalidImageError",
+    "InvalidOperationError",
+    "OperationExecutionError",
+    "OperationSpec",
+    "OperationRecord",
+    "ProcessingOperation",
+    "CallableOperation",
+    "ProcessingPipeline",
     "SUPPORTED_FORMATS",
     "MIN_ZOOM",
     "MAX_ZOOM",
