@@ -1,0 +1,109 @@
+# Virtual environments
+venv/
+.venv/
+ENV/
+env/
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Testing
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+htmlcov/
+
+# Type checking
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+.project
+.pydevproject
+.settings/
+*.sublime-project
+*.sublime-workspace
+
+# Scientific data (DO NOT COMMIT)
+*.zarr
+*.zip
+data/
+datasets/
+samples/
+*.tif
+*.tiff
+*.jpg
+*.jpeg
+*.png
+# Exception: test data
+!tests/data/**/*
+
+# OS-specific
+.DS_Store
+Thumbs.db
+*.log
+
+# Local configuration
+local_config.py
+config.local.ini
+
+# Build and documentation
+docs/_build/
+site/
+.sphinx/
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+.#*
+
+# Node (for documentation)
+node_modules/
+package-lock.json
+yarn.lock
+
+# Platform-specific
+.vscode-server/
