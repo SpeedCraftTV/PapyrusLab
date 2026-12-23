@@ -9,7 +9,7 @@ import json
 import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,7 @@ class ImageMetadata:
     original_size: int
     load_timestamp: str
     processing_history: list[dict] = None  # type: ignore
+    source_sha256: Optional[str] = None
 
     def __post_init__(self):
         """Initialize processing history if not provided."""
@@ -64,6 +65,7 @@ class DataManager:
         file_path: str,
         image_array,
         bit_depth: int,
+        source_sha256: Optional[str] = None,
     ) -> bool:
         """
         Register an image and its metadata.
@@ -95,6 +97,7 @@ class DataManager:
                 dtype=str(image_array.dtype),
                 original_size=image_array.nbytes,
                 load_timestamp=str(path.stat().st_mtime),
+                source_sha256=source_sha256,
             )
 
             self.metadata_registry[str(path)] = metadata
@@ -165,7 +168,31 @@ class DataManager:
         if metadata is None:
             return []
 
-        return metadata.processing_history if metadata.processing_history is not None else []
+        history = metadata.processing_history if metadata.processing_history is not None else []
+        return cast(list[dict], json.loads(json.dumps(history, allow_nan=False)))
+
+    def clear_processing_history(self, file_path: str) -> bool:
+        """Clear the recorded processing history for one registered image."""
+        metadata = self.metadata_registry.get(file_path)
+        if metadata is None:
+            logger.warning(f"No metadata found for {file_path}")
+            return False
+        metadata.processing_history.clear()
+        logger.info(f"Cleared processing history for {Path(file_path).name}")
+        return True
+
+    def set_processing_history(self, file_path: str, history: list[dict]) -> bool:
+        """Replace one image's mirrored history with an independent copy."""
+        metadata = self.metadata_registry.get(file_path)
+        if metadata is None:
+            logger.warning(f"No metadata found for {file_path}")
+            return False
+        metadata.processing_history = cast(
+            list[dict],
+            json.loads(json.dumps(history, allow_nan=False)),
+        )
+        logger.info(f"Synchronized processing history for {Path(file_path).name}")
+        return True
 
     def clear_registry(self):
         """Clear all registered metadata."""

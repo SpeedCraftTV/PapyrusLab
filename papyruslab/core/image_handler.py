@@ -157,7 +157,12 @@ class ImageHandler:
         if self.current_image is None:
             return None
 
-        img = self.current_image.copy()
+        return self.array_to_rgb(self.current_image)
+
+    @staticmethod
+    def array_to_rgb(image: np.ndarray) -> np.ndarray:
+        """Return an independent RGB representation of a scientific array."""
+        img = np.array(image, copy=True, order="K")
 
         if len(img.shape) == 2:
             # Grayscale to RGB

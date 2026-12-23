@@ -138,6 +138,34 @@ class TestDataManager:
         assert history[0]["operation"] == "op1"
         assert history[1]["operation"] == "op2"
 
+    def test_source_identity_and_history_replacement_are_independent(
+        self,
+        data_manager,
+        sample_image_array,
+        tmp_path,
+    ):
+        """Test source identity and defensive history synchronization."""
+        test_file = tmp_path / "test.png"
+        test_file.touch()
+        data_manager.register_image(
+            str(test_file),
+            sample_image_array,
+            bit_depth=8,
+            source_sha256="sha256-value",
+        )
+
+        metadata = data_manager.get_metadata(str(test_file))
+        assert metadata is not None
+        assert metadata.source_sha256 == "sha256-value"
+
+        history = [{"operation": "brightness", "parameters": {"delta": 2}}]
+        assert data_manager.set_processing_history(str(test_file), history)
+        history[0]["parameters"]["delta"] = 99
+        stored = data_manager.get_processing_history(str(test_file))
+        assert stored == [{"operation": "brightness", "parameters": {"delta": 2}}]
+        stored[0]["parameters"]["delta"] = 77
+        assert data_manager.get_processing_history(str(test_file))[0]["parameters"]["delta"] == 2
+
     def test_clear_registry(self, data_manager, sample_image_array, tmp_path):
         """Test clearing the metadata registry."""
         test_file = tmp_path / "test.png"
