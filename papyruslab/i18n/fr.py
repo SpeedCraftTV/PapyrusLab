@@ -58,6 +58,25 @@ STRINGS = {
     "dialog_open_image": "Ouvrir un fichier image",
     "dialog_open_folder": "Sélectionner un dossier",
     "dialog_save_as": "Enregistrer l'image sous",
+    "dialog_export": "Export scientifique",
+    "export_source": "Source",
+    "export_original": "Image originale",
+    "export_processed": "Image traitée",
+    "export_format": "Format",
+    "export_destination": "Destination",
+    "export_metadata": "Écrire le fichier JSON de métadonnées associé",
+    "button_browse": "Parcourir",
+    "export_destination_required": "Choisissez une destination d'export.",
+    "export_error": "Erreur d'export",
+    "export_overwrite_question": "La destination existe. La remplacer ?",
+    "export_overwrite_and_remove_question": (
+        "L'image existe et son ancien JSON de métadonnées sera supprimé. Continuer ?"
+    ),
+    "export_remove_stale_metadata_question": (
+        "Un ancien JSON de métadonnées existe sans métadonnées pour cet export. Le supprimer ?"
+    ),
+    "export_failed": "L'export scientifique n'a pas pu être terminé. Les détails techniques sont journalisés.",
+    "export_complete": "Export terminé",
     "title_error": "Erreur",
     # Status bar
     "status_ready": "Prêt",

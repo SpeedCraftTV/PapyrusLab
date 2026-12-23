@@ -37,6 +37,11 @@ from papyruslab.core.constants import (
     SUPPORTED_FORMATS_FILTER,
 )
 from papyruslab.core.data_manager import DataManager
+from papyruslab.core.export import (
+    ExportContext,
+    ScientificExporter,
+    ScientificExportError,
+)
 from papyruslab.core.image_handler import ImageHandler
 from papyruslab.core.operations import (
     BrightnessOperation,
@@ -53,6 +58,7 @@ from papyruslab.core.processing import (
 )
 from papyruslab.i18n.translator import Translator
 from papyruslab.ui.styles import DARK_THEME
+from papyruslab.ui.widgets.export_dialog import ExportDialog
 from papyruslab.ui.widgets.file_explorer import FileExplorer
 from papyruslab.ui.widgets.histogram_widget import HistogramWidget
 from papyruslab.ui.widgets.history_widget import HistoryWidget
@@ -314,6 +320,11 @@ class MainWindow(QMainWindow):
         self.action_open_folder.triggered.connect(self.on_open_folder)
         file_menu.addAction(self.action_open_folder)
 
+        self.action_export = QAction(self.tr(self.translator._("action_export")))
+        self.action_export.triggered.connect(self.on_export)
+        self.action_export.setEnabled(False)
+        file_menu.addAction(self.action_export)
+
         file_menu.addSeparator()
 
         self.action_exit = QAction(self.tr(self.translator._("action_exit")))
@@ -443,6 +454,128 @@ class MainWindow(QMainWindow):
 
         if folder_path:
             self.file_explorer.load_folder(folder_path)
+
+    def on_export(self) -> None:
+        """Export the original or active scientific image without changing state."""
+        if self.pipeline is None or self.original_scientific is None:
+            return
+        dialog = ExportDialog(
+            self.original_scientific,
+            (
+                self.processed_scientific
+                if self.processed_scientific is not None
+                else self.pipeline.current
+            ),
+            self.translator,
+        )
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        try:
+            destination = ScientificExporter.normalize_destination(
+                dialog.destination, dialog.selected_format
+            )
+        except ScientificExportError:
+            logger.exception("Could not normalize scientific export destination")
+            self.status_label.showMessage(self.translator._("export_error"))
+            return
+        metadata_destination = destination.with_suffix(destination.suffix + ".json")
+        image_exists = destination.exists()
+        metadata_exists = metadata_destination.exists()
+        overwrite_authorized = False
+        remove_stale_metadata_authorized = False
+        if dialog.include_metadata and (image_exists or metadata_exists):
+            answer = QMessageBox.question(
+                self,
+                self.translator._("dialog_export"),
+                self.translator._("export_overwrite_question"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            overwrite_authorized = True
+        elif not dialog.include_metadata and image_exists and metadata_exists:
+            answer = QMessageBox.question(
+                self,
+                self.translator._("dialog_export"),
+                self.translator._("export_overwrite_and_remove_question"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            overwrite_authorized = True
+            remove_stale_metadata_authorized = True
+        elif not dialog.include_metadata and image_exists:
+            answer = QMessageBox.question(
+                self,
+                self.translator._("dialog_export"),
+                self.translator._("export_overwrite_question"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            overwrite_authorized = True
+        elif not dialog.include_metadata and metadata_exists:
+            answer = QMessageBox.question(
+                self,
+                self.translator._("dialog_export"),
+                self.translator._("export_remove_stale_metadata_question"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            remove_stale_metadata_authorized = True
+        array = (
+            self.original_scientific
+            if dialog.selected_source == "original"
+            else self.processed_scientific
+        )
+        if array is None:
+            return
+        context = ExportContext(
+            source_filename=self.current_image_path,
+            source_sha256=self.pipeline.source_sha256,
+            original_dimensions=tuple(self.pipeline.original.shape),
+            original_dtype=str(self.pipeline.original.dtype),
+            non_finite_policy=self.pipeline.non_finite_policy,
+            active_history_step=self.pipeline.active_step,
+            exported_history_step=(
+                0 if dialog.selected_source == "original" else self.pipeline.active_step
+            ),
+            operations_applied=tuple(
+                record.to_scientific_dict() for record in self.pipeline.history
+            ),
+            operations_redo=tuple(
+                record.to_scientific_dict() for record in self.pipeline.redo_history
+            ),
+            source_kind=dialog.selected_source,
+        )
+        try:
+            result = ScientificExporter().export(
+                array,
+                destination,
+                dialog.selected_format,
+                context=context,
+                source_path=self.current_image_path,
+                include_metadata=dialog.include_metadata,
+                overwrite=overwrite_authorized,
+                remove_stale_metadata=remove_stale_metadata_authorized,
+            )
+        except ScientificExportError:
+            logger.exception("Scientific export failed")
+            QMessageBox.critical(
+                self,
+                self.translator._("title_error"),
+                self.translator._("export_failed"),
+            )
+            self.status_label.showMessage(self.translator._("status_error"))
+            return
+        self.status_label.showMessage(
+            f"{self.translator._('export_complete')}: {result.image_path.name}"
+        )
 
     def on_file_selected(self, file_path: str):
         """Handle file selection from explorer."""
@@ -740,6 +873,7 @@ class MainWindow(QMainWindow):
             self.history_widget.clear()
             self.action_undo.setEnabled(False)
             self.action_redo.setEnabled(False)
+            self.action_export.setEnabled(False)
             return
         self.history_widget.set_history(
             [record.to_scientific_dict() for record in self.pipeline.timeline],
@@ -752,6 +886,7 @@ class MainWindow(QMainWindow):
         )
         self.action_undo.setEnabled(self.pipeline.can_undo())
         self.action_redo.setEnabled(self.pipeline.can_redo())
+        self.action_export.setEnabled(True)
 
     def on_zoom_changed(self, zoom: float):
         """Handle zoom level change."""
@@ -772,6 +907,7 @@ class MainWindow(QMainWindow):
         # Update all action texts
         self.action_open.setText(self.translator._("action_open"))
         self.action_open_folder.setText(self.translator._("action_open_folder"))
+        self.action_export.setText(self.translator._("action_export"))
         self.action_exit.setText(self.translator._("action_exit"))
         self.action_undo.setText(self.translator._("action_undo"))
         self.action_redo.setText(self.translator._("action_redo"))
@@ -845,6 +981,7 @@ class MainWindow(QMainWindow):
         self.original_scientific = None
         self.processed_scientific = None
         self.current_image_path = None
+        self.action_export.setEnabled(False)
         self.histogram_widget.clear()
         self.history_widget.clear()
         self._update_scientific_views()

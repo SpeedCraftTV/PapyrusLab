@@ -11,6 +11,14 @@ from papyruslab.core.constants import (
     ZOOM_STEP,
 )
 from papyruslab.core.data_manager import DataManager
+from papyruslab.core.export import (
+    ExportContext,
+    ExportFileError,
+    ExportResult,
+    ScientificExporter,
+    ScientificExportError,
+    UnsupportedExportError,
+)
 from papyruslab.core.histogram import (
     HistogramError,
     HistogramResult,
@@ -39,6 +47,12 @@ from papyruslab.core.processing import (
 
 __all__ = [
     "DataManager",
+    "ExportContext",
+    "ExportFileError",
+    "ExportResult",
+    "ScientificExportError",
+    "ScientificExporter",
+    "UnsupportedExportError",
     "ImageHandler",
     "HistogramError",
     "HistogramResult",
